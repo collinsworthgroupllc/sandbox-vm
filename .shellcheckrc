@@ -1,0 +1,6 @@
+# For tests/check.sh and editors: follow each `. FILE` into the file a `# shellcheck source=` line
+# names. Those paths are from the repo's top folder, which is the script's own folder (SCRIPTDIR) for
+# setup.sh and sandbox-git, and SCRIPTDIR/.. for host/common.sh, host/linux.sh and host/mac.sh.
+external-sources=true
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/..

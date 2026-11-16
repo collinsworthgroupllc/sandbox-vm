@@ -1,0 +1,62 @@
+# Settings for ./setup.sh --config FILE. Options on the command line override these (--allow and
+# --block options add to the ALLOW and BLOCK lines). Copy this file to make your own, e.g. one per
+# kind of VM.
+#
+# KEY=VALUE, one per line; "#" starts a comment. The file is read, never run, and an unknown KEY
+# stops setup.sh. Leave a value empty (or the line out) for the default; ./setup.sh --help shows
+# this host's defaults and limits.
+
+# VM name (default: the first unused xubuntu<YY>-sb<N>, e.g. xubuntu26-sb2)
+NAME=
+
+# Size (defaults: 3/4 of the host's CPUs, 1/2 of its RAM, an 80G disk; each lowered to what this
+# host can spare). MEMORY and DISK take a whole number with M, G or T (binary: G means GiB), such
+# as 16G or 8192M; a bare number means G.
+CPUS=
+MEMORY=
+DISK=
+
+# Network: nat (default; through this host's network, VPN and filtering) or bridged (joins the
+# LAN directly, skipping them). BRIDGE: Linux, the host bridge to use; Mac, the interface.
+NETWORK=nat
+BRIDGE=
+
+# Clipboard sharing between the host and the VM (true or false; default true)
+CLIPBOARD=true
+
+# A sound card (true or false; default true), so you can talk to AI apps in the VM. It also gives
+# code in the VM this host's microphone: docs/network.md, "Sound and the microphone".
+SOUND=true
+
+# 3D acceleration on a Linux host with an Intel or AMD GPU (true or false; default true). It helps
+# WebGL, but lets code in the VM reach the host's graphics stack. A Mac VM has none either way.
+GPU_ACCEL=true
+
+# DNS servers for the installer and the VM, used for every name instead of the network's (e.g. for a
+# VPN that stops the VM's DNS answering): IP addresses, IPV4:PORT or [IPV6]:PORT, separated by
+# commas, e.g. 1.1.1.1,1.0.0.1 or 192.168.64.1:5300 (host/mac/dns-forwarder.sh). Default: the
+# network's. See docs/dns.md.
+DNS=
+
+# Let sb-agent reach these through its firewall: a network (10.20.0.0/16, 10.20.1.5) or
+# ADDRESS:PORT[/udp] (10.20.1.5:8443, [fd00::5]:8443/udp). One rule per line; repeat ALLOW for more.
+#ALLOW=10.20.0.0/16
+#ALLOW=10.20.1.5:8443
+
+# Keep sb-agent off these too, in the same form as ALLOW: e.g. your router's real public address,
+# when a VPN carries all of this host's traffic (docs/firewall.md, "The VPN caveat"), or its own
+# public IPv6 address with bridged networking or on a Mac (docs/firewall.md, "The router's IPv6
+# address"). One rule per line; repeat BLOCK for more.
+#BLOCK=203.0.113.7
+
+# Linux only: the folder for the VM's disk, seed and log (default /mnt/<NAME>)
+STORAGE=
+
+# Optional tool sets for sb-agent (true or false; default false)
+CLAUDE=false
+CODEX=false
+GROK=false
+VSCODE=false
+CURSOR=false
+JETBRAINS=false
+ANDROID=false

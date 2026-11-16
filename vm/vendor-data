@@ -1,0 +1,3 @@
+#cloud-config
+# Empty vendor-data — NoCloud looks for it alongside user-data and meta-data
+# on the cidata seed ISO.

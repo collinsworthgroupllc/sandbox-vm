@@ -1,0 +1,14 @@
+*.log
+.idea
+.claude/settings.local.json
+
+# Python byte code: an import writes it, unless Python runs with -B or the script turns it off
+__pycache__/
+*.pyc
+
+# Mac setup: the DNS forwarder's config
+.build/
+
+# macOS Finder metadata and AppleDouble files (copied from Mac volumes)
+.DS_Store
+._*

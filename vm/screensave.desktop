@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Screensaver Off
+Comment=Turn off the screensaver, lock screen and screen blanking; the host's own screen lock protects the session
+Exec=/usr/local/lib/sandbox-vm/screensave.sh
+OnlyShowIn=XFCE;
+StartupNotify=false
+Terminal=false

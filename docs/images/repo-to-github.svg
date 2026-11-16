@@ -1,0 +1,210 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 16 948 654" width="948" height="654" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;Noto Sans&quot;, Helvetica, Arial, sans-serif">
+  <title id="title">From your repo to GitHub, through quarantine</title>
+  <desc id="desc">The VM runs inside your host. Numbered steps, 0 to 9. 0: you clone your repo on your host and check out a branch. 1: init copies your branch into the VM. 2: fetch brings the agent's commits to quarantine on your host. 3: a raw copy goes to a temp folder. 4: scanners run on it. 5: they report to you. 6: you merge the commit fetch names. 7: you push to GitHub. 8: sandbox-git push sends your commits back to the VM. 9: you pull other people's changes from GitHub to your repo. The VM has no git hosting credentials, so it cannot push to GitHub. fetch never merges into your branches.</desc>
+  <style>
+  .bg{fill:#ffffff}
+  .t{fill:#1f2328}
+  .m{fill:#59636e}
+  .r{fill:#cf222e}
+  .card{fill:#ffffff;stroke:#c8d1da}
+  .z-you{fill:#eff6ff;stroke:#b6d3f7}
+  .z-vm{fill:#f6f2ff;stroke:#d5c8f2}
+  .z-out{fill:#f3f5f7;stroke:#d0d7de}
+  .zt-you{fill:#0a5ac2}
+  .zt-vm{fill:#6639ba}
+  .zt-out{fill:#59636e}
+  .tile-blue{fill:#ddebff}.ic-blue{stroke:#0a5ac2}
+  .tile-purple{fill:#ebe3ff}.ic-purple{stroke:#6639ba}
+  .tile-amber{fill:#fdf0c9}.ic-amber{stroke:#8a5a00}
+  .tile-green{fill:#d8f5e0}.ic-green{stroke:#1a7f37}
+  .tile-slate{fill:#e8ecf0}.ic-slate{stroke:#454f5b}
+  .allow{stroke:#1a7f37}
+  .allow-head{fill:#1a7f37}
+  .block{stroke:#cf222e}
+  .stop-bg{fill:#ffffff;stroke:#cf222e}
+  .stop-x{stroke:#cf222e}
+  .badge{fill:#1a7f37}
+  .badge-t{fill:#ffffff}
+  @media (prefers-color-scheme: dark){
+    .bg{fill:#0d1117}
+    .t{fill:#e6edf3}
+    .m{fill:#9ba5b0}
+    .r{fill:#ff7b72}
+    .card{fill:#161b22;stroke:#3d444d}
+    .z-you{fill:#0c1d33;stroke:#1f4a80}
+    .z-vm{fill:#1a1430;stroke:#4a3a80}
+    .z-out{fill:#141a21;stroke:#30363d}
+    .zt-you{fill:#79b8ff}
+    .zt-vm{fill:#c3a6ff}
+    .zt-out{fill:#9ba5b0}
+    .tile-blue{fill:#12305a}.ic-blue{stroke:#79b8ff}
+    .tile-purple{fill:#2e2352}.ic-purple{stroke:#c3a6ff}
+    .tile-amber{fill:#3d2e0a}.ic-amber{stroke:#e3b341}
+    .tile-green{fill:#10361f}.ic-green{stroke:#56d364}
+    .tile-slate{fill:#262c34}.ic-slate{stroke:#b0b9c3}
+    .allow{stroke:#3fb950}
+    .allow-head{fill:#3fb950}
+    .block{stroke:#f85149}
+    .stop-bg{fill:#0d1117;stroke:#f85149}
+    .stop-x{stroke:#f85149}
+    .badge{fill:#238636}
+    .badge-t{fill:#ffffff}
+  }
+  </style>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0.8L10 5 0 9.2z" class="allow-head"/></marker>
+    <g id="stop"><circle r="8.5" class="stop-bg" stroke-width="1.75"/><path d="M-3.4 -3.4L3.4 3.4M3.4 -3.4L-3.4 3.4" class="stop-x" stroke-width="2.1" stroke-linecap="round"/></g>
+  </defs>
+  <rect x="16" y="16" width="948" height="654" rx="14" class="bg"/>
+
+  <!-- Card: GitHub, or your git hosting -->
+  <rect x="20" y="20" width="940" height="54" rx="9" class="z-out" stroke-width="1.25"/>
+  <rect x="372" y="35" width="24" height="24" rx="6" class="tile-slate"/>
+  <g transform="translate(376 39) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-slate"><path d="M7 19a4.5 4.5 0 0 1-.7-8.9A6 6 0 0 1 18 9.6 4.7 4.7 0 0 1 17.5 19z"/></g>
+  <text x="404" y="52" font-size="15" class="t" font-weight="600">GitHub, or your git hosting</text>
+
+  <!-- Zone: Your host -->
+  <rect x="20" y="106" width="940" height="526" rx="12" class="z-you" stroke-width="1.25"/>
+  <text x="36" y="127" font-size="13" class="zt-you" font-weight="600">Your host</text>
+
+  <!-- Zone: The VM, as sb-agent -->
+  <rect x="44" y="158" width="550" height="106" rx="12" class="z-vm" stroke-width="1.25"/>
+  <text x="60" y="179" font-size="13" class="zt-vm" font-weight="600">The VM, as sb-agent</text>
+
+  <!-- Card: ~/development/REPO -->
+  <rect x="60" y="190" width="518" height="62" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="72" y="200" width="24" height="24" rx="6" class="tile-purple"/>
+  <g transform="translate(76 204) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-purple"><path d="M3 7a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></g>
+  <text x="104" y="217" font-size="15" class="t" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">~/development/REPO</text>
+  <text x="104" y="238" font-size="13" class="m">the agent commits here</text>
+
+  <!-- Card: Quarantine -->
+  <rect x="44" y="350" width="170" height="100" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="56" y="361" width="24" height="24" rx="6" class="tile-amber"/>
+  <g transform="translate(60 365) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-amber"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></g>
+  <text x="88" y="378" font-size="15" class="t" font-weight="600">Quarantine</text>
+  <text x="56" y="399" font-size="12" class="m" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">refs/sandbox-git/vm/</text>
+  <text x="56" y="417" font-size="13" class="m">not merged,</text>
+  <text x="56" y="435" font-size="13" class="m">not checked out</text>
+
+  <!-- Card: Your repo and branches -->
+  <rect x="240" y="350" width="696" height="70" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="482" y="373" width="24" height="24" rx="6" class="tile-blue"/>
+  <g transform="translate(486 377) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-blue"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="7" r="2.5"/><path d="M6 7.5v9M18 9.5c0 4.5-6 4-10.5 6.5"/></g>
+  <text x="514" y="390" font-size="15" class="t" font-weight="600">Your repo and branches</text>
+
+  <!-- Card: Temp folder -->
+  <rect x="44" y="528" width="170" height="82" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="56" y="539" width="24" height="24" rx="6" class="tile-slate"/>
+  <g transform="translate(60 543) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-slate"><path d="M3 7a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></g>
+  <text x="88" y="556" font-size="15" class="t" font-weight="600">Temp folder</text>
+  <text x="88" y="577" font-size="13" class="m">raw file contents,</text>
+  <text x="88" y="595" font-size="13" class="m">no checkout</text>
+
+  <!-- Card: Scanners and flagged changes -->
+  <rect x="310" y="528" width="290" height="82" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="322" y="539" width="24" height="24" rx="6" class="tile-amber"/>
+  <g transform="translate(326 543) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-amber"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/></g>
+  <text x="354" y="556" font-size="15" class="t" font-weight="600">Scanners and flagged changes</text>
+  <text x="354" y="577" font-size="13" class="m">gitleaks, semgrep,</text>
+  <text x="354" y="595" font-size="13" class="m">osv-scanner, shellcheck</text>
+
+  <!-- Card: You read the report and the diff -->
+  <rect x="696" y="528" width="240" height="82" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="708" y="548" width="24" height="24" rx="6" class="tile-blue"/>
+  <g transform="translate(712 552) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-blue"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></g>
+  <text x="740" y="565" font-size="15" class="t" font-weight="600">You read the report</text>
+  <text x="740" y="583" font-size="15" class="t" font-weight="600">and the diff</text>
+
+  <!-- Blocked: VM to GitHub -->
+  <path d="M300 190 L300 87" class="block" fill="none" stroke-width="2" stroke-dasharray="6 5"/>
+  <use href="#stop" x="300" y="87"/>
+  <text x="314" y="127" font-size="13" class="r" font-weight="600">blocked:</text>
+  <text x="314" y="145" font-size="13" class="r">no git hosting credentials</text>
+
+  <!-- Allowed: 2 fetch -->
+  <path d="M129 252 L129 350" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <circle cx="129" cy="307" r="11" class="badge"/>
+  <text x="129" y="311.5" font-size="12.5" font-weight="700" text-anchor="middle" class="badge-t">2</text>
+  <text x="147" y="289" font-size="13" class="t">fetch: git over</text>
+  <text x="147" y="307" font-size="13" class="t">SSH, every object</text>
+  <text x="147" y="325" font-size="13" class="t">checked</text>
+
+  <!-- Allowed: 1 init -->
+  <path d="M274 350 L274 252" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <circle cx="274" cy="307" r="11" class="badge"/>
+  <text x="274" y="311.5" font-size="12.5" font-weight="700" text-anchor="middle" class="badge-t">1</text>
+  <text x="292" y="289" font-size="13" class="t">init: adds the</text>
+  <text x="292" y="307" font-size="13" class="t">sandbox remote,</text>
+  <text x="292" y="325" font-size="13" class="t">copies your branch in</text>
+
+  <!-- Allowed: 8 sandbox-git push -->
+  <path d="M444 350 L444 252" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <circle cx="444" cy="307" r="11" class="badge"/>
+  <text x="444" y="311.5" font-size="12.5" font-weight="700" text-anchor="middle" class="badge-t">8</text>
+  <text x="462" y="289" font-size="13" class="t">sandbox-git</text>
+  <text x="462" y="307" font-size="13" class="t">push: your</text>
+  <text x="462" y="325" font-size="13" class="t">commits back</text>
+
+  <!-- Blocked: fetch never merges -->
+  <path d="M556 252 L556 337" class="block" fill="none" stroke-width="2" stroke-dasharray="6 5"/>
+  <use href="#stop" x="556" y="337"/>
+  <text x="568" y="289" font-size="13" class="r" font-weight="600">blocked:</text>
+  <text x="568" y="307" font-size="13" class="r">fetch never</text>
+  <text x="568" y="325" font-size="13" class="r">merges</text>
+
+  <!-- Allowed: 0 clone -->
+  <path d="M656 74 L656 350" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <circle cx="656" cy="307" r="11" class="badge"/>
+  <text x="656" y="311.5" font-size="12.5" font-weight="700" text-anchor="middle" class="badge-t">0</text>
+  <text x="674" y="298" font-size="13" class="t">clone or</text>
+  <text x="674" y="316" font-size="13" class="t">checkout</text>
+
+  <!-- Allowed: 7 push -->
+  <path d="M750 350 L750 74" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <circle cx="750" cy="307" r="11" class="badge"/>
+  <text x="750" y="311.5" font-size="12.5" font-weight="700" text-anchor="middle" class="badge-t">7</text>
+  <text x="768" y="289" font-size="13" class="t">git push</text>
+  <text x="768" y="307" font-size="13" class="t">origin,</text>
+  <text x="768" y="325" font-size="13" class="t">by you</text>
+
+  <!-- Allowed: 9 pull -->
+  <path d="M836 74 L836 350" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <circle cx="836" cy="307" r="11" class="badge"/>
+  <text x="836" y="311.5" font-size="12.5" font-weight="700" text-anchor="middle" class="badge-t">9</text>
+  <text x="854" y="289" font-size="13" class="t">git pull origin:</text>
+  <text x="854" y="307" font-size="13" class="t">others'</text>
+  <text x="854" y="325" font-size="13" class="t">changes</text>
+
+  <!-- Allowed: 3 raw copy -->
+  <path d="M129 450 L129 528" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <circle cx="129" cy="489" r="11" class="badge"/>
+  <text x="129" y="493.5" font-size="12.5" font-weight="700" text-anchor="middle" class="badge-t">3</text>
+  <text x="147" y="494" font-size="13" class="t">raw copy</text>
+
+  <!-- Allowed: 4 scan -->
+  <path d="M214 569 L310 569" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <circle cx="262" cy="569" r="11" class="badge"/>
+  <text x="262" y="573.5" font-size="12.5" font-weight="700" text-anchor="middle" class="badge-t">4</text>
+  <text x="262" y="550" font-size="13" class="t" text-anchor="middle">scan</text>
+
+  <!-- Allowed: 5 report -->
+  <path d="M600 569 L696 569" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <circle cx="648" cy="569" r="11" class="badge"/>
+  <text x="648" y="573.5" font-size="12.5" font-weight="700" text-anchor="middle" class="badge-t">5</text>
+  <text x="648" y="550" font-size="13" class="t" text-anchor="middle">report</text>
+
+  <!-- Allowed: 6 merge -->
+  <path d="M816 528 L816 420" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <circle cx="816" cy="474" r="11" class="badge"/>
+  <text x="816" y="478.5" font-size="12.5" font-weight="700" text-anchor="middle" class="badge-t">6</text>
+  <text x="798" y="470" font-size="13" class="t" text-anchor="end">you merge the commit</text>
+  <text x="798" y="488" font-size="13" class="t" text-anchor="end">fetch names</text>
+
+  <!-- Legend -->
+  <path d="M36 656 h40" class="allow" stroke-width="2" marker-end="url(#head)"/>
+  <text x="86" y="660.5" font-size="13" class="t">Allowed</text>
+  <path d="M166 656 h34" class="block" stroke-width="2" stroke-dasharray="6 5"/>
+  <use href="#stop" x="206" y="656"/>
+  <text x="224" y="660.5" font-size="13" class="t">Blocked</text>
+</svg>

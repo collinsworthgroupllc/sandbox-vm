@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Auto Resize
+Comment=Resize the desktop when the VM viewer window changes size
+Exec=/usr/local/lib/sandbox-vm/auto-resize.sh
+OnlyShowIn=XFCE;
+StartupNotify=false
+Terminal=false

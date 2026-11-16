@@ -1,0 +1,8 @@
+sandbox-vm
+Copyright 2026 Collinsworth Group LLC
+https://www.collinsworth.com
+
+This repository includes host/linux/osinfo/ubuntu-26.04.xml, changed from osinfo-db
+(https://gitlab.com/libosinfo/osinfo-db). That file is under the GNU General Public
+License version 2 or later, not the Apache License. The GPL's text is in
+host/linux/osinfo/LICENSE, and the file's header says what was changed.

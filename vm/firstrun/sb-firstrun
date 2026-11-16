@@ -1,0 +1,162 @@
+#!/bin/bash
+# Finishes setting up an account after the VM install. Installed in the VM as
+# /usr/local/bin/sb-firstrun and started at every desktop login, for every user, by
+# /etc/xdg/autostart/sb-firstrun.desktop.
+#
+# Each account has its own script, /usr/local/lib/sandbox-vm/firstrun/<user>.sh (sb-admin: Google
+# Chrome; sb-agent: its developer tools). `<user>.sh --pending` says whether it has work left
+# (exit 0, listing it) or not. Only then does this open a terminal, so you can watch progress and
+# answer sudo prompts, and run the script there. The scripts record what finished, so a failed run
+# picks up again at the next login, and an updated script runs again. Output is appended to
+# ~/sb-firstrun.log.
+#
+#   sb-firstrun                 what login runs: a terminal if there's work left, else nothing
+#   sb-firstrun --in-terminal   run this account's script here
+
+set -uo pipefail
+
+USER_NAME="$(id -un)"
+USER_SCRIPT="/usr/local/lib/sandbox-vm/firstrun/${USER_NAME}.sh"
+LOG="$HOME/sb-firstrun.log"
+# Held while the script runs, so a second login can't start it twice
+LOCK="$HOME/.config/sb-firstrun/running.lock"
+TITLE="Sandbox setup ($USER_NAME)"
+HEARTBEAT_SECONDS=60
+
+banner() {
+    echo "═════════════════════════════════════════════════════"
+    printf '  %s\n' "$@"
+    echo "═════════════════════════════════════════════════════"
+}
+
+# The VM's name on the host, from the settings setup.sh wrote (/etc/sb-vm.conf), else the hostname
+vm_name() {
+    local name
+    name="$(sed -n 's/^VM_NAME=//p' /etc/sb-vm.conf 2>/dev/null | tr -d "'\"")"
+    printf '%s' "${name:-$(hostname)}"
+}
+
+# Succeeds if this account's script has work left. Its errors go to the log, where they can be found
+# (they'd only reach ~/.xsession-errors otherwise).
+work_left() {
+    local status=0
+    bash "$USER_SCRIPT" --pending >/dev/null 2>>"$LOG" || status=$?
+    if [ "$status" -gt 1 ]; then
+        echo "sb-firstrun: $USER_SCRIPT --pending failed (exit $status) at $(date)" >>"$LOG"
+    fi
+    [ "$status" -eq 0 ]
+}
+
+# heartbeat: prints a line whenever the setup has printed nothing for a while, so a long quiet step
+# doesn't look hung. Many tools hide their progress bar when their output goes to the log. Stops by
+# itself if this script ends.
+heartbeat() {
+    local size seen=-1
+    while kill -0 "$$" 2>/dev/null; do
+        sleep "$HEARTBEAT_SECONDS"
+        size="$(wc -c <"$LOG" 2>/dev/null)" || size=0
+        if [ "$size" = "$seen" ]; then
+            echo "Still running, $((SECONDS / 60)) min so far. This step prints nothing while it" \
+                "works. If it's asking for a password, type it."
+            # This line isn't output from the setup
+            size="$(wc -c <"$LOG" 2>/dev/null)" || size=0
+        fi
+        seen="$size"
+    done
+}
+
+# take_lock: takes the lock on file descriptor 9 for as long as this runs; fails only if another
+# sb-firstrun holds it (a missing flock doesn't stop the setup)
+take_lock() {
+    local status=0
+    mkdir -p "$(dirname "$LOCK")"
+    exec 9>>"$LOCK"
+    flock -n 9 || status=$?
+    [ "$status" -ne 1 ]
+}
+
+already_running() {
+    ! (take_lock)
+}
+
+open_terminal() {
+    if command -v xfce4-terminal >/dev/null 2>&1; then
+        exec xfce4-terminal --title="$TITLE" -x "$0" --in-terminal
+    fi
+    if command -v x-terminal-emulator >/dev/null 2>&1; then
+        exec x-terminal-emulator -T "$TITLE" -e "$0" --in-terminal
+    fi
+    echo "sb-firstrun: no terminal app (xfce4-terminal) to run $USER_SCRIPT in; run it by hand:" \
+        "sb-firstrun --in-terminal" | tee -a "$LOG" >&2
+    exit 1
+}
+
+run_in_terminal() {
+    if ! take_lock; then
+        echo "Sandbox setup for $USER_NAME is already running in another window."
+        read -rp "Press Enter to close this window. " _
+        exit 0
+    fi
+
+    # tee and the scripts get no copy of the lock's descriptor, so nothing they leave running (a
+    # background service keeping the output open) can hold the lock after this finishes
+    exec > >(tee -a "$LOG" 9>&-) 2>&1
+
+    banner "Sandbox setup for $USER_NAME — started $(date)"
+    echo
+    echo "To do:"
+    bash "$USER_SCRIPT" --pending 9>&- | sed 's/^/  /'
+    echo
+
+    heartbeat 9>&- &
+    heartbeat_pid=$!
+    rc=0
+    bash "$USER_SCRIPT" 9>&- || rc=$?
+    kill "$heartbeat_pid" 2>/dev/null
+
+    if [ "$rc" -eq 0 ]; then
+        # Panel icons for the apps the setup just installed (Chrome, the IDEs)
+        "/usr/local/lib/sandbox-vm/panel-launchers.sh" 9>&- || true
+        echo
+        banner "Sandbox setup complete at $(date)." \
+            "It runs again only if something changes. Log: $LOG"
+        # After both accounts' setups, the VM is ready to check. sb-agent can't read sb-admin's
+        # stamp, but only sb-admin's setup installs Chrome.
+        if [ "$USER_NAME" = sb-agent ]; then
+            echo
+            if [ "$(dpkg-query -W -f '${Status}' google-chrome-stable 2>/dev/null)" = "install ok installed" ]; then
+                echo "Next, check the VM from the host. In the sandbox-vm folder there, run:"
+            else
+                echo "Next, log out and log in as sb-admin, so its setup runs too (it installs Chrome)."
+                echo "Then check the VM from the host. In the sandbox-vm folder there, run:"
+            fi
+            echo
+            echo "    ./setup.sh --verify $(vm_name)"
+            echo
+        fi
+    else
+        echo
+        banner "Sandbox setup FAILED (exit $rc) at $(date)." \
+            "It will retry at your next login. Log: $LOG" \
+            "To retry now: sb-firstrun --in-terminal"
+    fi
+    read -rp "Press Enter to close this window. " _
+}
+
+# An account without its own script (none of this is for it)
+if [ ! -r "$USER_SCRIPT" ]; then
+    exit 0
+fi
+
+case "${1:-}" in
+    "")
+        if already_running || ! work_left; then
+            exit 0
+        fi
+        open_terminal ;;
+    --in-terminal)
+        run_in_terminal ;;
+    *)
+        echo "Usage: sb-firstrun [--in-terminal]" >&2
+        exit 2 ;;
+esac

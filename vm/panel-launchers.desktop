@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Panel Launchers
+Comment=Add panel icons for the browsers, terminal, editor, calculator, spreadsheet, file manager, installed IDEs and the Claude app
+Exec=/usr/local/lib/sandbox-vm/panel-launchers.sh
+OnlyShowIn=XFCE;
+StartupNotify=false
+Terminal=false

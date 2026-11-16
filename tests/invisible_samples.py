@@ -1,0 +1,15 @@
+"""Invisible characters for test_clean.py and test_export.py. They're written out here, not read from
+host/sandbox-git/invisible.py, so that a gap in that list fails a test."""
+
+# Both ends of every range in Unicode's Default_Ignorable_Code_Point (DerivedCoreProperties.txt,
+# 18.0), without the four below, and U+2028, U+2029, U+2800 and U+FFF9-FFFB, which aren't on it.
+FLAGGED_IN_FILES = [0x00AD, 0x034F, 0x061C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180E, 0x180F,
+                    0x200B, 0x200C, 0x200E, 0x200F, 0x2028, 0x2029, 0x202A, 0x202E, 0x2060, 0x2065,
+                    0x206F, 0x2800, 0x3164, 0xFE00, 0xFE0D, 0xFFA0, 0xFFF0, 0xFFF8, 0xFFF9, 0xFFFB,
+                    0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0000, 0xE0041, 0xE007F, 0xE0100, 0xE01EF,
+                    0xE0FFF]
+# Normal text uses these: emoji are built with the first three, and files can start with the last.
+NOT_FLAGGED = [0x200D, 0xFE0E, 0xFE0F, 0xFEFF]
+# The characters just past those ranges, which are ordinary and have to stay that way.
+BESIDE = [0x00AC, 0x00AE, 0x0350, 0x061B, 0x1161, 0x17B6, 0x180A, 0x1810, 0x2027, 0x202F, 0x2801,
+          0x3165, 0xFE10, 0xFFA1, 0x1BCA4, 0x1D17B, 0xE1000]

@@ -1,0 +1,192 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 16 948 824" width="948" height="824" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;Noto Sans&quot;, Helvetica, Arial, sans-serif">
+  <title id="title">What can reach what</title>
+  <desc id="desc">The VM runs inside your host. From your host you reach your networks, and you reach the VM by SSH. By default you also share the clipboard with the VM, and code in the VM can record from your microphone while the VM's window is open. sb-agent sends a placeholder key to the LLM proxy, which uses the real key to reach the provider APIs over HTTPS. sb-agent reaches the public internet through its firewall. The firewall blocks sb-agent from your networks. sb-agent cannot read the keys and has no sudo. It has no shared folders and no way to start SSH to your host. sb-admin is not filtered, so it reaches your networks and the public internet. Never run agents there.</desc>
+  <style>
+  .bg{fill:#ffffff}
+  .t{fill:#1f2328}
+  .m{fill:#59636e}
+  .r{fill:#cf222e}
+  .card{fill:#ffffff;stroke:#c8d1da}
+  .z-you{fill:#eff6ff;stroke:#b6d3f7}
+  .z-vm{fill:#f6f2ff;stroke:#d5c8f2}
+  .z-out{fill:#f3f5f7;stroke:#d0d7de}
+  .zt-you{fill:#0a5ac2}
+  .zt-vm{fill:#6639ba}
+  .zt-out{fill:#59636e}
+  .tile-blue{fill:#ddebff}.ic-blue{stroke:#0a5ac2}
+  .tile-purple{fill:#ebe3ff}.ic-purple{stroke:#6639ba}
+  .tile-amber{fill:#fdf0c9}.ic-amber{stroke:#8a5a00}
+  .tile-green{fill:#d8f5e0}.ic-green{stroke:#1a7f37}
+  .tile-slate{fill:#e8ecf0}.ic-slate{stroke:#454f5b}
+  .allow{stroke:#1a7f37}
+  .allow-head{fill:#1a7f37}
+  .block{stroke:#cf222e}
+  .stop-bg{fill:#ffffff;stroke:#cf222e}
+  .stop-x{stroke:#cf222e}
+  .badge{fill:#1a7f37}
+  .badge-t{fill:#ffffff}
+  @media (prefers-color-scheme: dark){
+    .bg{fill:#0d1117}
+    .t{fill:#e6edf3}
+    .m{fill:#9ba5b0}
+    .r{fill:#ff7b72}
+    .card{fill:#161b22;stroke:#3d444d}
+    .z-you{fill:#0c1d33;stroke:#1f4a80}
+    .z-vm{fill:#1a1430;stroke:#4a3a80}
+    .z-out{fill:#141a21;stroke:#30363d}
+    .zt-you{fill:#79b8ff}
+    .zt-vm{fill:#c3a6ff}
+    .zt-out{fill:#9ba5b0}
+    .tile-blue{fill:#12305a}.ic-blue{stroke:#79b8ff}
+    .tile-purple{fill:#2e2352}.ic-purple{stroke:#c3a6ff}
+    .tile-amber{fill:#3d2e0a}.ic-amber{stroke:#e3b341}
+    .tile-green{fill:#10361f}.ic-green{stroke:#56d364}
+    .tile-slate{fill:#262c34}.ic-slate{stroke:#b0b9c3}
+    .allow{stroke:#3fb950}
+    .allow-head{fill:#3fb950}
+    .block{stroke:#f85149}
+    .stop-bg{fill:#0d1117;stroke:#f85149}
+    .stop-x{stroke:#f85149}
+    .badge{fill:#238636}
+    .badge-t{fill:#ffffff}
+  }
+  </style>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0.8L10 5 0 9.2z" class="allow-head"/></marker>
+    <g id="stop"><circle r="8.5" class="stop-bg" stroke-width="1.75"/><path d="M-3.4 -3.4L3.4 3.4M3.4 -3.4L-3.4 3.4" class="stop-x" stroke-width="2.1" stroke-linecap="round"/></g>
+  </defs>
+  <rect x="16" y="16" width="948" height="824" rx="14" class="bg"/>
+
+  <!-- Zone: Your networks -->
+  <rect x="20" y="20" width="940" height="74" rx="12" class="z-you" stroke-width="1.25"/>
+  <text x="36" y="41" font-size="13" class="zt-you" font-weight="600">Your networks</text>
+
+  <!-- Card: LAN and router, services on your host, private networks on a VPN -->
+  <rect x="190" y="33" width="600" height="48" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="202" y="45" width="24" height="24" rx="6" class="tile-blue"/>
+  <g transform="translate(206 49) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-blue"><rect x="9" y="3" width="6" height="6" rx="1"/><rect x="3" y="15" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/><path d="M12 9v3M6 15v-3h12v3"/></g>
+  <text x="234" y="62" font-size="15" class="t" font-weight="600">LAN and router, services on your host, private networks on a VPN</text>
+
+  <!-- Zone: Your host -->
+  <rect x="20" y="144" width="940" height="522" rx="12" class="z-you" stroke-width="1.25"/>
+  <text x="36" y="165" font-size="13" class="zt-you" font-weight="600">Your host</text>
+
+  <!-- Card: You -->
+  <rect x="274" y="174" width="432" height="56" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="286" y="181" width="24" height="24" rx="6" class="tile-blue"/>
+  <g transform="translate(290 185) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-blue"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8"/></g>
+  <text x="318" y="198" font-size="15" class="t" font-weight="600">You</text>
+  <text x="318" y="219" font-size="13" class="m">your files, logins and GitHub access</text>
+
+  <!-- Zone: The VM -->
+  <rect x="40" y="322" width="900" height="324" rx="12" class="z-vm" stroke-width="1.25"/>
+  <text x="56" y="343" font-size="13" class="zt-vm" font-weight="600">The VM</text>
+
+  <!-- Card: sb-agent's firewall -->
+  <rect x="60" y="360" width="200" height="90" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="72" y="393" width="24" height="24" rx="6" class="tile-amber"/>
+  <g transform="translate(76 397) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-amber"><path d="M12 2l8 3v6c0 5-3.4 9-8 11-4.6-2-8-6-8-11V5z"/><path d="M9 12l2 2 4-4"/></g>
+  <text x="104" y="410" font-size="15" class="t" font-weight="600">sb-agent's firewall</text>
+
+  <!-- Card: sb-agent -->
+  <rect x="335" y="360" width="310" height="90" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="347" y="375" width="24" height="24" rx="6" class="tile-purple"/>
+  <g transform="translate(351 379) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-purple"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l4 3-4 3M13 16h4"/></g>
+  <text x="379" y="392" font-size="15" class="t" font-weight="600">sb-agent</text>
+  <text x="379" y="413" font-size="13" class="m">agents, containers, emulators</text>
+  <text x="379" y="431" font-size="13" class="m">no sudo</text>
+
+  <!-- Card: sb-admin -->
+  <rect x="720" y="360" width="200" height="90" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="732" y="375" width="24" height="24" rx="6" class="tile-slate"/>
+  <g transform="translate(736 379) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-slate"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="17" r="2"/></g>
+  <text x="764" y="392" font-size="15" class="t" font-weight="600">sb-admin</text>
+  <text x="764" y="413" font-size="13" class="m">has sudo, isn't filtered</text>
+  <text x="764" y="431" font-size="13" class="m">never run agents here</text>
+
+  <!-- Card: LLM proxy, as sb-llm-proxy -->
+  <rect x="335" y="534" width="310" height="90" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="347" y="549" width="24" height="24" rx="6" class="tile-green"/>
+  <g transform="translate(351 553) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-green"><circle cx="7.5" cy="15.5" r="5.5"/><path d="M21 2l-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/></g>
+  <text x="379" y="566" font-size="15" class="t" font-weight="600">LLM proxy, as sb-llm-proxy</text>
+  <text x="379" y="587" font-size="13" class="m" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace">127.0.0.1:4141</text>
+  <text x="379" y="605" font-size="13" class="m">holds the real API keys</text>
+
+  <!-- Zone: Public internet -->
+  <rect x="20" y="728" width="940" height="76" rx="12" class="z-out" stroke-width="1.25"/>
+  <text x="36" y="749" font-size="13" class="zt-out" font-weight="600">Public internet</text>
+
+  <!-- Card: LLM provider APIs -->
+  <rect x="335" y="742" width="310" height="48" rx="9" class="card" stroke-width="1.25"/>
+  <rect x="347" y="754" width="24" height="24" rx="6" class="tile-slate"/>
+  <g transform="translate(351 758) scale(.67)" fill="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="ic-slate"><path d="M7 19a4.5 4.5 0 0 1-.7-8.9A6 6 0 0 1 18 9.6 4.7 4.7 0 0 1 17.5 19z"/></g>
+  <text x="379" y="771" font-size="15" class="t" font-weight="600">LLM provider APIs</text>
+
+  <!-- Allowed: you to your networks -->
+  <path d="M490 174 L490 94" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+
+  <!-- Allowed: you to the VM, SSH -->
+  <path d="M362 230 L362 322" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+
+  <!-- Allowed: clipboard and microphone -->
+  <path d="M462 230 L462 322" class="allow" fill="none" stroke-width="2" marker-end="url(#head)" marker-start="url(#head)"/>
+
+  <!-- Blocked: sb-agent to you -->
+  <path d="M618 360 L618 243" class="block" fill="none" stroke-width="2" stroke-dasharray="6 5"/>
+  <use href="#stop" x="618" y="243"/>
+  <text x="350" y="271" font-size="13" class="t" text-anchor="end">SSH with your key,</text>
+  <text x="350" y="289" font-size="13" class="t" text-anchor="end">sandbox-git</text>
+  <text x="474" y="262" font-size="13" class="t">clipboard and</text>
+  <text x="474" y="280" font-size="13" class="t">microphone,</text>
+  <text x="474" y="298" font-size="13" class="t">shared by default</text>
+  <text x="630" y="262" font-size="13" class="r" font-weight="600">blocked:</text>
+  <text x="630" y="280" font-size="13" class="r">no shared folders, no way</text>
+  <text x="630" y="298" font-size="13" class="r">to start SSH to your host</text>
+
+  <!-- Allowed: sb-agent to firewall -->
+  <path d="M335 405 L260 405" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+
+  <!-- Blocked: firewall to your networks -->
+  <path d="M160 360 L160 107" class="block" fill="none" stroke-width="2" stroke-dasharray="6 5"/>
+  <use href="#stop" x="160" y="107"/>
+  <text x="172" y="280" font-size="13" class="r" font-weight="600">blocked</text>
+
+  <!-- Allowed: firewall to internet -->
+  <path d="M160 450 L160 728" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <text x="172" y="702" font-size="13" class="t">allowed</text>
+
+  <!-- Allowed: sb-admin to your networks -->
+  <path d="M820 360 L820 94" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <text x="832" y="280" font-size="13" class="t">not filtered</text>
+
+  <!-- Allowed: sb-admin to internet -->
+  <path d="M820 450 L820 728" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <text x="832" y="702" font-size="13" class="t">not filtered</text>
+
+  <!-- Blocked: sb-agent to sb-admin -->
+  <path d="M645 405 L707 405" class="block" fill="none" stroke-width="2" stroke-dasharray="6 5"/>
+  <use href="#stop" x="707" y="405"/>
+  <text x="682.5" y="372" font-size="13" class="r" text-anchor="middle" font-weight="600">blocked:</text>
+  <text x="682.5" y="390" font-size="13" class="r" text-anchor="middle">no sudo</text>
+
+  <!-- Allowed: placeholder key -->
+  <path d="M430 450 L430 534" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <text x="418" y="496" font-size="13" class="t" text-anchor="end">placeholder key</text>
+
+  <!-- Blocked: keys -->
+  <path d="M550 450 L550 521" class="block" fill="none" stroke-width="2" stroke-dasharray="6 5"/>
+  <use href="#stop" x="550" y="521"/>
+  <text x="562" y="487" font-size="13" class="r" font-weight="600">blocked:</text>
+  <text x="562" y="505" font-size="13" class="r">can't read the keys</text>
+
+  <!-- Allowed: proxy to providers -->
+  <path d="M490 624 L490 742" class="allow" fill="none" stroke-width="2" marker-end="url(#head)"/>
+  <text x="502" y="702" font-size="13" class="t">real key, HTTPS, /v1/ paths only</text>
+
+  <!-- Legend -->
+  <path d="M36 826 h40" class="allow" stroke-width="2" marker-end="url(#head)"/>
+  <text x="86" y="830.5" font-size="13" class="t">Allowed</text>
+  <path d="M166 826 h34" class="block" stroke-width="2" stroke-dasharray="6 5"/>
+  <use href="#stop" x="206" y="826"/>
+  <text x="224" y="830.5" font-size="13" class="t">Blocked</text>
+</svg>

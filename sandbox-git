@@ -1,0 +1,322 @@
+#!/bin/bash
+# sandbox-git: moves work between a git repo on this host and a copy of it that an AI agent works on
+# as sb-agent inside a sandbox VM made by setup.sh, without giving the VM any access to your git
+# hosting (GitHub etc.). This host pushes branches into the VM over SSH, fetches the agent's commits
+# back and scans them; you review and merge them yourself, then push to your hosting service.
+#
+# Usage: sandbox-git [--vm NAME | --host ADDRESS] init|push|fetch|diff|remove ...   (see --help)
+#
+# Runs on macOS's /bin/bash 3.2 with BSD tools and on Linux. Needs git, ssh and python3.
+# This file has the settings, output, usage and main; its parts in host/sandbox-git/ have the rest,
+# one job each (sourced after usage).
+#
+# Everything that comes back from the VM is treated as hostile:
+#   - git checks every object it receives (fsck), fetches no tags, never recurses into submodules
+#     and may only use ssh. A commit too big to scan (a git bomb) is refused before anything lists
+#     its files, and no file written from what the VM sends grows past 4 GB. fetch's copies for the
+#     scanners can still take up to about twice SANDBOX_GIT_MAX_BYTES in the temp folder.
+#   - SSH logs in as sb-agent only, with agent, X11 and port forwarding off and no shared
+#     connections, so nothing on this host is reachable from the VM through it.
+#   - The fetched files are copied out as raw blobs (git ls-tree + git cat-file) into a temp folder.
+#     That's not a checkout: no .gitattributes filter (e.g. Git LFS) runs, export-ignore can't hide
+#     a file, no file is made executable, no symlink is created and no '.git' path is written. The
+#     scanners run on that copy, with the scanners' own ignore files left out of it.
+#   - Text from the VM (commit messages, branch and file names, git's "remote:" lines, scanner
+#     output) is shown with control and invisible Unicode characters made visible, so it can't drive
+#     the terminal or hide lines.
+#   - Nothing is ever merged, checked out or run here.
+
+set -euo pipefail
+
+# Ranges such as [0-9] must mean ASCII: in a UTF-8 locale they also match ², ٣ and é. Only this shell
+# changes, as LC_COLLATE isn't exported; LC_ALL would override it, so its value moves to LANG.
+if [ -n "${LC_ALL:-}" ]; then export LANG="$LC_ALL"; unset LC_ALL; fi
+LC_COLLATE=C
+
+REMOTE=sandbox                                  # the git remote init adds to your repo
+VM_REFS=refs/sandbox-git/vm                     # every VM branch as last fetched (not all scanned)
+SCANNED_REFS=refs/sandbox-git/scanned           # each branch's commit fetch scanned, which diff shows
+WALKED_REFS=refs/sandbox-git/walked             # for a branch, a blob: the reflog entry of sandbox/BRANCH
+                                                # where fetch's update changed nothing (plain_git_walk)
+VM_USER=sb-agent                                # the only VM account sandbox-git logs in as
+# SEMGREP_CONFIG and SEMGREP_MAX_BYTES are in host/sandbox-git/scanner-settings.sh, which
+# vulnerability-scanning.sh shares
+GITLEAKS_SETTINGS="${SANDBOX_GIT_GITLEAKS_CONFIG:-}"   # your gitleaks config (e.g. an allow list), outside the repo
+OSV_SETTINGS="${SANDBOX_GIT_OSV_CONFIG:-}"             # your osv-scanner config (e.g. ignored vulnerabilities)
+LOG_SHOWN=40                                    # commits fetch lists before "... and N more" (all are in commits.txt)
+FILES_SHOWN=60                                  # changed files fetch lists, the same way (changed-files.txt)
+SCAN_LINES=150                                  # lines of a scanner's findings shown (all are in its report)
+# How to install the scanners: --help shows it, and so does fetch when one is missing
+SCANNERS_INSTALL="macOS: brew install gitleaks semgrep osv-scanner shellcheck
+Linux: sudo apt install shellcheck, pipx install semgrep, and gitleaks and osv-scanner from their
+  GitHub releases pages (or Homebrew). Not the osv-scanner snap: snaps can't read /tmp, where
+  fetch scans."
+unset GIT_SSH                                   # only our GIT_SSH_COMMAND decides how git runs ssh
+# The diff's pathspecs (:/ and :(top,exclude,literal)PATH) must mean what they say. With
+# GIT_LITERAL_PATHSPECS, git reads :/ as a file name, and the diff comes out empty. With
+# GIT_ICASE_PATHSPECS, leaving out big.txt also leaves out BIG.txt.
+unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
+SELF="$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")"   # this script, for the shell commands init writes
+
+# This script's own folder in the repo, following symlinks (a link to it in ~/bin, say): its parts
+# are in host/sandbox-git there. readlink without -f, which macOS only has from 12.3.
+repo_dir() {
+    local path="${BASH_SOURCE[0]}" link dir
+    while [ -L "$path" ]; do
+        link="$(readlink "$path")"
+        case "$link" in /*) path="$link" ;; *) path="$(dirname "$path")/$link" ;; esac
+    done
+    dir="$(CDPATH='' cd -P -- "$(dirname -- "$path")" && pwd -P)" || exit 1
+    # Read from stdin, there's no file to go by: the folder found would be the shell's or yours,
+    # and the parts it then loaded would be from there. So the path must be this file. A copy
+    # outside the repo has no host/sandbox-git next to it.
+    if [ ! "$path" -ef "$dir/sandbox-git" ] || [ ! -f "$dir/host/sandbox-git/helpers.sh" ]; then
+        echo "Run sandbox-git from the repo by its path, such as ~/sandbox-vm/sandbox-git, or through a symbolic link to it (ln -s)." \
+            "Read from stdin, or copied out of the repo, it can't find its parts (host/sandbox-git)." >&2
+        exit 1
+    fi
+    printf '%s\n' "$dir"
+}
+SANDBOX_VM_DIR="$(repo_dir)"                    # this repo (sandbox-vm)
+SANDBOX_GIT_LIB="$SANDBOX_VM_DIR/host/sandbox-git"
+# NAME_RE and SANDBOX_KEY, the same as setup.sh's
+# shellcheck source=host/names.sh
+. "$SANDBOX_VM_DIR/host/names.sh"
+ALIASES_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/sandbox-git/aliases.sh"   # those commands, for every repo
+
+# Colors only on a terminal, so logs and pipes get plain text.
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    RED='\033[0;31m'; GRN='\033[0;32m'; YLW='\033[1;33m'; CYN='\033[0;36m'; BLD='\033[1m'; RST='\033[0m'
+else
+    RED=''; GRN=''; YLW=''; CYN=''; BLD=''; RST=''
+fi
+# Messages are printed as-is (%s), so a backslash in a value can't garble them.
+info() { printf '%b[•]%b %s\n' "$CYN" "$RST" "$*"; }
+ok()   { printf '%b[✓]%b %s\n' "$GRN" "$RST" "$*"; }
+warn() { printf '%b[!]%b %s\n' "$YLW" "$RST" "$*"; }
+note() { printf '    %s\n' "$*"; }
+important() { printf '%b[★] %s%b\n' "$YLW" "$*" "$RST"; }   # all bold yellow: not to be missed
+say_error() { printf '%b[✗]%b %s\n' "$RED" "$RST" "$*" >&2; }
+die()  { say_error "$*"; exit 1; }
+indent() { sed 's/^/    /'; }
+
+usage() {
+    cat <<'EOF'
+Usage: sandbox-git [--vm NAME | --host ADDRESS] init [DIR]
+       sandbox-git [--vm NAME | --host ADDRESS] push [BRANCH]
+       sandbox-git [--vm NAME | --host ADDRESS] fetch [--keep] [BRANCH]
+       sandbox-git diff [BRANCH]
+       sandbox-git [--vm NAME | --host ADDRESS] remove [--force]
+       sandbox-git --help
+
+Shares a git repo on this host with an AI agent working as sb-agent in a sandbox VM, without giving the
+VM any access to your git hosting: this host pushes branches into a copy of the repo in the VM, fetches
+the agent's commits back and scans them; you review and merge them, then push them to your hosting
+service (GitHub etc.) from this host as usual. Run it inside your repo on this host.
+
+Commands:
+  init [DIR]      create DIR in the VM (default ~/development/<this repo's folder name>) as a git
+                  repo for sb-agent (and give sb-agent your git user.name and user.email if it has
+                  no git identity yet), add a remote named 'sandbox' here pointing at it (origin
+                  and your other remotes stay as they are), push your current branch into it,
+                  checked out, and write this repo's shell commands (below)
+  push [BRANCH]   push BRANCH (default: the current one) into the VM. git refuses if the VM's copy
+                  has commits you haven't merged, or uncommitted changes in its checkout
+  fetch [BRANCH]  fetch BRANCH (default: the current one) from the VM as sandbox/BRANCH, list the
+                  commits and files the agent changed on it, flag risky changes, copy the files into
+                  a temp folder (raw contents: nothing checked out, nothing run) and scan them with
+                  gitleaks, semgrep, osv-scanner and shellcheck, whichever are installed. Never
+                  merges: it ends with the merge command for the commit it scanned (merge that, not
+                  sandbox/BRANCH).
+      --keep      keep the copied files to browse (otherwise only the scan reports are kept)
+  diff [BRANCH]   page through the full diff of the commit fetch last scanned, with control and
+                  invisible Unicode characters shown as <U+XXXX>. Every file shows as text: neither a NUL
+                  byte nor your .gitattributes can hide one. A file over 50 MB gets one line
+                  instead, saying how to see it. If only its old version is that big, the new
+                  one shows in full
+  remove          delete the VM's copy of this repo, then this repo's 'sandbox' remote, its sandbox/
+                  branches and its shell commands (your own branches stay). Stops, removing nothing,
+                  if the VM's copy has uncommitted changes, stashes or commits not in your branches
+      --force     remove anyway, and remove this host's side even when the VM can't be reached
+
+Shell commands (init writes them; BRANCH defaults to the current one):
+  pullAgent<Repo> [BRANCH]      e.g. pullAgentMyapp: sandbox-git fetch (scans; never merges)
+  push<Hosting><Repo> [BRANCH]  e.g. pushGithubMyapp: git push origin BRANCH, to your git hosting
+  scanRepo                      vulnerability-scanning.sh on the repo you're in, on this host
+  <Hosting> is origin's service (Github, Gitlab, Bitbucket, Codeberg), else the remote's name. They
+  work from any folder and are kept in ~/.config/sandbox-git/aliases.sh. The first init asks before
+  adding a line to your shell's startup file to load it. They're a starting point: edit that file to
+  change them or add your own.
+
+Which VM:
+  --vm NAME       a VM made by setup.sh: its address is looked up (virsh or utmctl) and remembered
+  --host ADDRESS  the VM's IP address or SSH host name
+  With neither, push and fetch use the VM that init remembered, or the address in the 'sandbox' remote.
+
+Workflow:
+  cd ~/src/myapp && git switch -c agent-task
+  sandbox-git --vm xubuntu26-sb2 init      # the VM gets ~/development/myapp, on branch agent-task
+  # in the VM, as sb-agent: cd ~/development/myapp and run the agent there; it commits as it goes
+  sandbox-git fetch                        # commits, changed files, risky changes, scans; no merge
+  sandbox-git diff                         # read every change
+  git merge --ff-only COMMIT               # once you're satisfied: the commit fetch scanned
+  git push origin agent-task               # to your hosting service, from this host
+  sandbox-git push                         # send your new commits back to the VM
+  sandbox-git remove                       # when the task is done: delete the VM's copy
+
+Safety:
+  - SSH logs in as sb-agent only, with agent and port forwarding off, using ~/.ssh/sandbox-vm_ed25519
+    when that key exists. Never use ssh -A with the VM.
+  - Scan here, not in the VM: there the agent, or anything it runs, can change the code, the
+    scanners or their settings after a scan. fetch scans the exact commit it fetched, on this host,
+    and the VM can't change anything here, so merge that commit and push it.
+  - Treat everything from the VM as untrusted. git hooks don't come along with a fetch, and fetch and
+    diff never check out or run anything. Running the code is up to you: after a merge, npm install,
+    make, the tests, or an IDE that trusts the folder all run the agent's code on this host. Build and
+    test in the VM.
+  - Before merging, read changes to .gitattributes (filters such as Git LFS run on checkout),
+    .lfsconfig, .gitmodules (git submodule update clones the URLs the agent wrote), CI workflows,
+    hooks, editor/AI-tool settings and package manifests. fetch lists them.
+  - A plain git fetch or git pull from 'sandbox' skips the scans and uses your normal SSH settings.
+    git switch BRANCH can make a branch that tracks the VM, so a bare git pull there does the same.
+    More in docs/git-sync.md, under "Plain git".
+  - Only push branches whose whole history you're happy for the VM to see.
+  - Keep git, ssh and the scanners up to date on this host: git parses everything the VM sends.
+
+Scanners, to install on this host:
+EOF
+    printf '%s\n' "$SCANNERS_INSTALL" | sed 's/^/  /'
+    cat <<'EOF'
+SANDBOX_GIT_SEMGREP_CONFIG picks semgrep's rules (default p/default, which semgrep downloads; not
+auto, which needs semgrep's metrics on). SANDBOX_GIT_GITLEAKS_CONFIG and SANDBOX_GIT_OSV_CONFIG name
+your own gitleaks and osv-scanner config files (e.g. test keys to allow, or vulnerabilities you've
+accepted): keep them outside the repo, where the VM can't change them. The VM's scanner settings
+files are always left out of the scan.
+  - gitleaks runs with --ignore-gitleaks-allow (8.18.1 and later), so the VM's gitleaks:allow
+    comments don't hide secrets. Older gitleaks still skips those lines; fetch lists the files that
+    have them.
+  - osv-scanner runs with --no-resolve (1.9.1 and later): it checks the versions the lock files and
+    manifests name against the OSV database, but doesn't work out the dependencies of those
+    dependencies. Working them out would make this host fetch package data from registries and URLs
+    that the agent's manifests (e.g. a pom.xml's repositories) can name, even private addresses on
+    your network. The cost: a manifest without a lock file is checked only for the dependencies it
+    lists itself. Lock files list every dependency, so commit them in the VM.
+  - semgrep scans files up to 10 MB (its own default is 1 MB); fetch lists any bigger file it
+    skipped, for you to read yourself.
+  - shellcheck checks every .sh and .bash file, with --norc so the VM's .shellcheckrc can't turn
+    checks off. It still honors "# shellcheck disable=" comments; fetch lists the files that have
+    them.
+
+Exit status: 0 done; 1 error, or a diff that stopped early; 2 fetch finished but needs attention: a
+scanner found something in a changed file, couldn't finish or isn't installed, semgrep skipped files
+over 10 MB or couldn't fully check some, a file name was unsafe or not scanned, the diff it showed
+was incomplete, one of your branches holds a commit plain git got from the VM that fetch never
+scanned, plain git moved sandbox/BRANCH during the scan, or it couldn't save the diff since the last
+scan. Read the report before merging.
+EOF
+}
+
+# The parts, in host/sandbox-git/: functions only, apart from the semgrep settings
+[ -f "$SANDBOX_GIT_LIB/helpers.sh" ] ||
+    die "sandbox-git's parts aren't in $SANDBOX_GIT_LIB: run sandbox-git from the sandbox-vm repo, or through a symbolic link to it (ln -s), not a copy or a hard link."
+# shellcheck source=host/sandbox-git/scanner-settings.sh
+. "$SANDBOX_GIT_LIB/scanner-settings.sh"
+# shellcheck source=host/sandbox-git/helpers.sh
+. "$SANDBOX_GIT_LIB/helpers.sh"
+# shellcheck source=host/linux/vm-ipv4.sh
+. "$SANDBOX_VM_DIR/host/linux/vm-ipv4.sh"
+# shellcheck source=host/mac/vm-ipv4.sh
+. "$SANDBOX_VM_DIR/host/mac/vm-ipv4.sh"
+# shellcheck source=host/sandbox-git/find-vm.sh
+. "$SANDBOX_GIT_LIB/find-vm.sh"
+# shellcheck source=host/sandbox-git/vm-ssh.sh
+. "$SANDBOX_GIT_LIB/vm-ssh.sh"
+# shellcheck source=host/sandbox-git/aliases.sh
+. "$SANDBOX_GIT_LIB/aliases.sh"
+# shellcheck source=host/sandbox-git/commands.sh
+. "$SANDBOX_GIT_LIB/commands.sh"
+# shellcheck source=host/sandbox-git/fetch.sh
+. "$SANDBOX_GIT_LIB/fetch.sh"
+# shellcheck source=host/sandbox-git/scan.sh
+. "$SANDBOX_GIT_LIB/scan.sh"
+
+# ---------------------------------------------------------------------------------------------------
+# Main
+
+# Removes the temp folder's scratch files on exit; scan reports (and --keep's copy) stay.
+cleanup() {
+    [ -n "${WORK:-}" ] && [ -d "$WORK" ] || return 0
+    rm -f "$WORK/git.out" "$WORK/ssh.raw" "$WORK/ssh.out" "$WORK/ssh.stdout" "$WORK/changes" "$WORK/diff-big" \
+          "$WORK/.semgrepignore" "$WORK/osv-scanner.toml" "$WORK/shell-scripts" \
+          "$WORK/gitleaks.json" "$WORK/gitleaks-renamed.json" "$WORK/renamed.names" "$WORK/semgrep.json" \
+          "$WORK/update-ref.err" "$WORK/plain-got" "$WORK/plain-trees" "$WORK/plain-unscanned" "$WORK/history" \
+          "$WORK/unchanged" "$WORK/semgrep-summary.err"
+    rm -rf "$WORK/renamed"
+    [ "$KEEP" = true ] || rm -rf "$WORK/files" "$WORK/left-out"
+    rmdir "$WORK" 2>/dev/null || true
+}
+
+main() {
+    local opt val tmp_base
+    OPT_VM=""; OPT_HOST=""; KEEP=false; FORCE=false; COMMAND=""; ARGS=(); ATTENTION=false; WORK=""
+    while [ $# -gt 0 ]; do
+        opt="$1"
+        case "$opt" in
+          --*=*) opt="${1%%=*}"; val="${1#*=}" ;;
+          *)     val="" ;;
+        esac
+        case "$opt" in
+          -h|--help|--keep|--force)
+            [ "$opt" = "$1" ] || die "$opt takes no value. See sandbox-git --help."
+            case "$opt" in --keep) KEEP=true ;; --force) FORCE=true ;; *) usage; exit 0 ;; esac
+            ;;
+          --vm|--host)
+            if [ "$opt" = "$1" ]; then
+                [ $# -ge 2 ] || die "$opt needs a value. See sandbox-git --help."
+                case "$2" in -*) die "$opt needs a value, not the option '$2'. See sandbox-git --help." ;; esac
+                val="$2"; shift
+            fi
+            [ -n "$val" ] || die "$opt needs a value. See sandbox-git --help."
+            case "$opt" in --vm) OPT_VM="$val" ;; *) OPT_HOST="$val" ;; esac
+            ;;
+          -*) die "Unknown option '$1'. See sandbox-git --help." ;;
+          *)
+            if [ -z "$COMMAND" ]; then COMMAND="$1"; else ARGS+=("$1"); fi
+            ;;
+        esac
+        shift
+    done
+
+    [ -n "$COMMAND" ] || { usage; exit 1; }
+    [ -z "$OPT_VM" ] || [ -z "$OPT_HOST" ] || die "Use --vm or --host, not both."
+    case "$COMMAND" in
+      init|push|fetch|diff|remove) ;;
+      *) die "Unknown command '$COMMAND'. Commands: init, push, fetch, diff, remove (see sandbox-git --help)." ;;
+    esac
+    [ "${#ARGS[@]}" -le 1 ] || die "Too many arguments for $COMMAND. See sandbox-git --help."
+    [ "$KEEP" = false ] || [ "$COMMAND" = fetch ] || die "--keep only goes with fetch."
+    [ "$FORCE" = false ] || [ "$COMMAND" = remove ] || die "--force only goes with remove."
+    [ "$COMMAND" != remove ] || [ "${#ARGS[@]}" -eq 0 ] ||
+        die "remove takes no arguments: it removes this repo's copy in the VM. See sandbox-git --help."
+    if [ "$COMMAND" = fetch ]; then
+        # Before enter_repo changes folder, so a relative path means what the user meant.
+        GITLEAKS_SETTINGS="$(settings_path SANDBOX_GIT_GITLEAKS_CONFIG "$GITLEAKS_SETTINGS")"
+        OSV_SETTINGS="$(settings_path SANDBOX_GIT_OSV_CONFIG "$OSV_SETTINGS")"
+    fi
+
+    require_tools
+    enter_repo
+    tmp_base="${TMPDIR:-/tmp}"
+    WORK="$(mktemp -d "${tmp_base%/}/sandbox-git.XXXXXX")" || die "Couldn't create a temp folder in $tmp_base."
+    trap cleanup EXIT
+
+    "cmd_$COMMAND" "${ARGS[@]+"${ARGS[@]}"}"
+    if [ "$ATTENTION" = true ]; then
+        exit 2
+    fi
+}
+
+# Run as a command; tests source it for the functions
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

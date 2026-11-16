@@ -1,0 +1,1899 @@
+#!/bin/bash
+# agent-net: sb-agent's network firewall. Keeps sb-agent, and the rootless containers, emulators and
+# user namespaces it runs, away from every private network, your LAN and this network's public IPv4
+# address, except what you allow. sb-admin, root and system services aren't filtered, and sb-agent
+# can ask a system service to reach the network for it: its DNS lookups go through
+# systemd-resolved, and install turns off printing, mDNS and PackageKit, which would reach your LAN
+# and the host for it, and two kernel protocols that send past the rules. On from the VM's install,
+# and loaded at every boot.
+#
+# Usage (changes as sb-admin, with sudo):
+#   agent-net status            what's blocked and allowed, how to change it; with sudo also what's
+#                               loaded and the latest blocked attempts
+#   agent-net allow RULE...     let sb-agent reach RULE, which is either
+#                                 a network or one address: everything in it, every port and protocol
+#                                   sudo agent-net allow 10.20.0.0/16
+#                                   sudo agent-net allow 10.20.1.5
+#                                 or ADDRESS:PORT: that TCP port; add /udp for UDP; IPv6 in brackets
+#                                   sudo agent-net allow 10.20.1.5:8443
+#                                   sudo agent-net allow 10.20.1.5:53/udp
+#                                   sudo agent-net allow [fd00::5]:8443
+#   agent-net block RULE...     stop sb-agent reaching RULE: a network, or ADDRESS:PORT (a blocked
+#                               port wins over every allow). --private: every private network
+#   agent-net remove RULE...    delete the allow or block rule for RULE, as status lists it
+#                               (--private: the private networks)
+#   agent-net detect            detect this network's public IPv4 address and IPv6 network, and
+#                               block them (done at boot and hourly; run it after moving the host to
+#                               another network)
+#   agent-net apply             load the rules again, e.g. after editing /etc/sb-agent-net.conf
+#   agent-net loaded            whether the rules are in force: prints how many packets they've
+#                               refused, or fails (verify-vm uses it)
+#   agent-net deputies          whether printing, mDNS and PackageKit are off: prints the units
+#                               that aren't, and fails if there are any (verify-vm uses it; needs no
+#                               root)
+#   agent-net popup             the notice shown when sb-admin logs in
+#   agent-net install           write the files that keep the rules in force (docs/firewall.md,
+#                               "Files and logs"), and turn off printing, mDNS and PackageKit (done
+#                               when the VM is installed)
+#   allow and block take --label TEXT: a note shown next to the rule
+#
+# The rules are kept in /etc/sb-agent-net.conf; what detect finds is kept in
+# /var/lib/sb-agent-net/detected.conf. Blocked ports win over everything; then traffic within the VM
+# and replies to sb-agent's own servers pass; then allowed networks and ports; then broadcast and
+# multicast are dropped and blocked networks are refused. Most of the blocked networks are blocked
+# for the LLM proxy's service too (docs/llm-proxy.md#what-the-proxy-can-reach says which).
+
+# Testing only: a test that sources this file can set these, and run as a command it ignores them.
+# SB_AGENT_NET_TEST_ROOT=DIR makes agent-net read and write every file under DIR instead of /
+# (DIR/etc/sb-agent-net.conf, DIR/var/lib/sb-agent-net/detected.conf, the systemd units, the polkit
+# rule, DIR/etc/subuid, DIR/run/...), skips the root check, filters the user SB_AGENT_NET_TEST_AGENT
+# (default sb-agent) and shows the popup to SB_AGENT_NET_TEST_ADMIN (default sb-admin). It still runs
+# the iptables, systemctl, journalctl, curl, ip and zenity it finds, so a test must stub them first.
+
+set -euo pipefail
+
+# Ranges such as [0-9] must mean ASCII: in a UTF-8 locale they also match ², ٣ and é. Only this shell
+# changes, as LC_COLLATE isn't exported; LC_ALL would override it, so its value moves to LANG.
+if [ -n "${LC_ALL:-}" ]; then export LANG="$LC_ALL"; unset LC_ALL; fi
+LC_COLLATE=C
+
+ROOT=""
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then ROOT="${SB_AGENT_NET_TEST_ROOT:-}"; fi
+if [ -n "$ROOT" ]; then
+    AGENT_USER="${SB_AGENT_NET_TEST_AGENT:-sb-agent}"
+    ADMIN_USER="${SB_AGENT_NET_TEST_ADMIN:-sb-admin}"
+else
+    AGENT_USER="sb-agent"
+    ADMIN_USER="sb-admin"
+fi
+
+# The files, as the VM has them (messages and file headers use these names)...
+CONF_NAME="/etc/sb-agent-net.conf"
+DETECTED_NAME="/var/lib/sb-agent-net/detected.conf"
+# ...and where they're read and written
+CONF="$ROOT$CONF_NAME"
+DETECTED="$ROOT$DETECTED_NAME"
+STATE_DIR="$(dirname "$DETECTED")"
+# How detect's last lookup of this network's public IPv4 address went: "found DATE" or "failed DATE"
+LAST_LOOKUP="$STATE_DIR/last-lookup"
+LAST_LOOKUP6="$STATE_DIR/last-lookup6"   # the same for IPv6: found, failed (with an IPv6 route) or none
+# Made when the boot fallback could load only the private networks for some IP family: it holds
+# those families (4, 6 or both); gone at the next load that works
+PRIVATE_ONLY="$ROOT/run/sb-agent-net/private-only"
+
+# fallback_blocked: what the boot fallback blocks, as messages say it: FALLBACK_BLOCKED, or for the
+# families in PRIVATE_ONLY only the private networks, as iptables refused the rest there too
+fallback_blocked() {
+    local families=""
+    if [ ! -e "$PRIVATE_ONLY" ]; then
+        printf '%s' "$FALLBACK_BLOCKED"
+        return 0
+    fi
+    # In braces, so a note removed since the -e above leaves no error behind
+    { read -r families <"$PRIVATE_ONLY"; } 2>/dev/null || true
+    case "$families" in
+      6) printf '%s' "every private network, and for IPv4 also the networks and ports blocked in the rules it could read (ip6tables refused those)" ;;
+      4) printf '%s' "every private network, and for IPv6 also the networks and ports blocked in the rules it could read (iptables refused those)" ;;
+      *) printf '%s' "only the private networks (iptables refused the blocks it could read too)" ;;
+    esac
+}
+# The units run this command from here
+AGENT_NET="/usr/local/bin/agent-net"
+# netrule.py parses addresses and rules files; from a checkout (or a test) it's the one next to this
+NETRULE="$ROOT/usr/local/lib/sandbox-vm/netrule.py"
+if [ ! -f "$NETRULE" ]; then
+    NETRULE="$(dirname "${BASH_SOURCE[0]}")/netrule.py"
+fi
+UNIT_DIR="$ROOT/etc/systemd/system"
+SERVICE="sb-agent-net.service"
+DETECT_SERVICE="sb-agent-net-detect.service"
+DETECT_TIMER="sb-agent-net-detect.timer"
+# The LLM proxy's service (docs/llm-proxy.md). Its unit blocks the private networks itself, and
+# agent-net adds the other networks blocked here, in this drop-in (update_proxy_filter)
+PROXY_SERVICE="sb-llm-proxy.service"
+PROXY_DROPIN="$UNIT_DIR/$PROXY_SERVICE.d/sb-agent-net.conf"
+# polkit takes the first answer, from the rules in file name order
+POLKIT_RULE="$ROOT/etc/polkit-1/rules.d/10-sb-agent-network.rules"
+POPUP_AUTOSTART="$ROOT/etc/xdg/autostart/sb-agent-net-popup.desktop"
+# Kernel network protocols that send through sockets of their own, with no owner, so the rules can't
+# match them, and that any user loads by opening a socket of their kind: rxrpc (AFS's RPC, over UDP)
+# and smc (IBM's Shared Memory Communications, whose TCP handshakes probe ports). Nothing in the VM
+# uses them, so MODPROBE_CONF stops their modules loading. verify-vm checks they can't be opened,
+# with its own list of the same names (check_kernel_sockets).
+BLOCKED_MODULES=(rxrpc smc)
+MODPROBE_CONF="$ROOT/etc/modprobe.d/sb-agent-net.conf"
+SUBUID="$ROOT/etc/subuid"
+NM_CONNECTION_DIRS=("$ROOT/etc/NetworkManager/system-connections" "$ROOT/run/NetworkManager/system-connections")
+# Held while the rules change, so a change and the timer's detect don't load over each other
+LOCK="$ROOT/run/sb-agent-net.lock"
+# OUTPUT jumps to OUT_CHAIN first; it sends sb-agent's packets through RULES_CHAIN, which sends the
+# ones it blocks to REJECT_CHAIN
+OUT_CHAIN="sb-agent-out"
+RULES_CHAIN="sb-agent-rules"
+REJECT_CHAIN="sb-agent-reject"
+# Blocked attempts are logged (rate-limited) to the kernel log with this prefix
+LOG_PREFIX="sb-agent blocked: "
+# Blocked instead of the rules if they can't be loaded at boot, rather than leaving sb-agent
+# unrestricted. The same list as `netrule.py private`, kept here too so this works even if python3
+# can't run.
+FAILSAFE_NETWORKS=(
+    10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 192.0.0.0/24 198.18.0.0/15
+    fc00::/7 fe80::/10 fec0::/10 64:ff9b:1::/48 64:ff9b::a00:0/104 64:ff9b::ac10:0/108
+    64:ff9b::c0a8:0/112 64:ff9b::a9fe:0/112 64:ff9b::6440:0/106 64:ff9b::c000:0/120
+    64:ff9b::c612:0/111
+)
+# What the boot fallback (apply --boot) blocks. Every message that says what it blocks uses this.
+FALLBACK_BLOCKED="every private network, and the networks and ports blocked in the rules it could read"
+# Where detect asks for this network's public IPv4 address, in order
+PUBLIC_IP_URLS=(https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com)
+# And its public IPv6 address (api.ipify.org has no IPv6 address, api6.ipify.org only that)
+PUBLIC_IP6_URLS=(https://api6.ipify.org https://ifconfig.me/ip https://icanhazip.com)
+# How many detected networks of each family, IPv4 and IPv6, detected.conf keeps (newest first). detect
+# runs hourly, so with a VPN that changes its exit address every hour, the router's IPv4 address stays
+# for this many lookups, less the VM's own IPv4 networks, which take a place each. The IPv6 lookups
+# have their own places, so they don't push it out sooner.
+MAX_DETECTED=32
+# What an address in the rules may look like (the same check as netrule.py's): IPv4/IPv6 address
+# characters and a prefix length only, so a value can't add iptables options
+ADDRESS_RE='^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$'
+POPUP_TITLE="sb-agent's firewall"
+POPUP_HIDE_LABEL="Don't show at login"
+# System services any local user can have reach the network, which they do as themselves (root,
+# avahi, lp, _apt), so sb-agent's rules don't see it: avahi publishes and browses mDNS for whoever
+# asks over D-Bus, cupsd connects to any address a local user gives it as a printer, cups-browsed
+# adds the printers the network advertises, and PackageKit lets a desktop session set a proxy at any
+# address, then has apt connect to it to refresh the package lists. Nothing in the VM needs them, so
+# install masks them (which works offline, in the installer's chroot; to undo: sudo systemctl
+# unmask UNIT...). apt still works with PackageKit masked: its apt hook ignores the failure.
+# DEPUTY_NAMES is what every message calls them: change it with the list.
+DEPUTY_UNITS=(avahi-daemon.socket avahi-daemon.service cups-browsed.service cups.path cups.socket cups.service
+              packagekit.service)
+DEPUTY_NAMES="printing, mDNS and PackageKit"
+# PackageKit's apt hook calls PackageKit after every apt run, and once PackageKit is masked it prints
+# an error each time. install moves it aside with a dpkg diversion, which upgrades keep, and apt
+# doesn't read a file whose name ends in .disabled.
+PACKAGEKIT_APT_HOOK="$ROOT/etc/apt/apt.conf.d/20packagekit"
+
+die() { echo "Error: $*" >&2; exit 1; }
+warn() { echo "Warning: $*" >&2; }
+
+# Prints the comment block at the top of this file
+usage() {
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+}
+
+is_root() {
+    [ -n "$ROOT" ] || [ "$(id -u)" -eq 0 ]
+}
+
+# require_root ARGS...: ARGS are the command line, for the message
+require_root() {
+    is_root || die "run it as root: sudo agent-net $*"
+}
+
+netrule() {
+    python3 -I "$NETRULE" "$@"
+}
+
+# covered ADDRESS NETWORK...: succeeds if ADDRESS (an address or network) lies within one of the
+# NETWORKS. If netrule.py can't tell, this says no, on purpose: every caller then adds a rule or a
+# note, so a failure errs towards blocking more, never towards skipping a block.
+covered() {
+    [ $# -gt 1 ] || return 1
+    netrule covered "$@" 2>/dev/null
+}
+
+# overlaps ADDRESS NETWORK...: succeeds if ADDRESS (an address or network) shares any address with
+# one of the NETWORKS
+overlaps() {
+    [ $# -gt 1 ] || return 1
+    netrule overlaps "$@" 2>/dev/null
+}
+
+# is_family ADDRESS 4|6
+is_family() {
+    if [[ "$1" == *:* ]]; then [ "$2" = 6 ]; else [ "$2" = 4 ]; fi
+}
+
+# nat64_form ADDRESS[/LEN]: an IPv4 address or network as it's reached through NAT64's well-known
+# prefix, 64:ff9b::/96 (203.0.113.0/24 -> 64:ff9b::cb00:7100/120). On an IPv6-only network a NAT64
+# gateway passes those on to IPv4, so each IPv4 block is blocked there too. Plain bash: the boot
+# fallback can't rely on python3. Fails for anything that isn't IPv4.
+nat64_form() {
+    local addr="${1%/*}" len=32 a b c d n=0
+    if [[ "$1" == */* ]]; then len="${1#*/}"; fi
+    [[ "$len" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$len))" -le 32 ] || return 1
+    len=$((10#$len))
+    [[ "$addr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    a=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})) c=$((10#${BASH_REMATCH[3]})) d=$((10#${BASH_REMATCH[4]}))
+    [ "$a" -le 255 ] && [ "$b" -le 255 ] && [ "$c" -le 255 ] && [ "$d" -le 255 ] || return 1
+    if [ "$len" -gt 0 ]; then
+        n=$(( ((a << 24) | (b << 16) | (c << 8) | d) & ((0xffffffff << (32 - len)) & 0xffffffff) ))
+    fi
+    printf '64:ff9b::%x:%x/%d\n' $((n >> 16)) $((n & 0xffff)) $((96 + len))
+}
+
+# family_forms ADDRESS FAMILY: the forms of ADDRESS that FAMILY's rules block: itself in its own
+# family, and an IPv4 one's NAT64 form in the IPv6 rules
+family_forms() {
+    if is_family "$1" "$2"; then
+        echo "$1"
+    elif [ "$2" = 6 ]; then
+        nat64_form "$1" || true
+    fi
+}
+
+take_lock() {
+    mkdir -p "$(dirname "$LOCK")"
+    exec 9> "$LOCK"
+    flock -w 60 9 || die "another agent-net has been changing the rules for a minute; try again later"
+}
+
+# --- Rules files ---
+
+# The rules, in file order: C_KIND (block-network, allow-network, allow, block), C_ADDR, C_PORT and
+# C_PROTO (empty for networks), C_LABEL. And the detected networks: D_ADDR, D_LABEL.
+C_KIND=(); C_ADDR=(); C_PORT=(); C_PROTO=(); C_LABEL=()
+D_ADDR=(); D_LABEL=()
+NETWORKS=(); ALLOW_NETS=(); ALLOWS=(); BLOCKS=()
+RULES_READ=true
+
+# read_rules_file FILE: prints FILE's rules as KIND ADDRESS PORT PROTO LABEL lines (tab-separated;
+# "-" for no port), after checking them. Dies, after netrule.py says what's wrong, if it can't.
+read_rules_file() {
+    local records kind addr port proto label
+    records="$(netrule conf "$1")" || die "couldn't read the rules in $1 (above)"
+    while IFS=$'\t' read -r kind addr port proto label; do
+        [ -n "$kind" ] || continue
+        # netrule.py already checked these; checked again, as they end up on iptables' command line
+        if [[ ! "$addr" =~ $ADDRESS_RE ]] || [[ ! "$port" =~ ^([0-9]+|-)$ ]] || [[ ! "$proto" =~ ^(tcp|udp|-)$ ]]; then
+            die "netrule.py returned an unexpected rule from $1: $kind $addr $port $proto"
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$kind" "$addr" "$port" "$proto" "$label"
+    done <<< "$records"
+}
+
+# Reads $CONF into the C_ arrays. Dies on a line it doesn't understand.
+read_config() {
+    local records kind addr port proto label
+    C_KIND=(); C_ADDR=(); C_PORT=(); C_PROTO=(); C_LABEL=()
+    [ -f "$CONF" ] || return 0
+    records="$(read_rules_file "$CONF")" || exit 1
+    while IFS=$'\t' read -r kind addr port proto label; do
+        [ -n "$kind" ] || continue
+        [ "$port" != - ] || port=""
+        [ "$proto" != - ] || proto=""
+        C_KIND+=("$kind"); C_ADDR+=("$addr"); C_PORT+=("$port"); C_PROTO+=("$proto"); C_LABEL+=("$label")
+    done <<< "$records"
+}
+
+# Reads $DETECTED into the D_ arrays. Dies on a line it doesn't understand.
+read_detected() {
+    local records kind addr port proto label
+    D_ADDR=(); D_LABEL=()
+    [ -f "$DETECTED" ] || return 0
+    records="$(read_rules_file "$DETECTED")" || exit 1
+    while IFS=$'\t' read -r kind addr port proto label; do
+        [ -n "$kind" ] || continue
+        [ "$kind" = block-network ] || die "only block-network rules belong in $DETECTED, not '$kind $addr'"
+        D_ADDR+=("$addr"); D_LABEL+=("$label")
+    done <<< "$records"
+}
+
+# rule_line INDEX: the $CONF line for rule INDEX
+rule_line() {
+    local i="$1" line
+    line="${C_KIND[i]} ${C_ADDR[i]}"
+    if [ -n "${C_PORT[i]}" ]; then
+        line+=" ${C_PORT[i]} ${C_PROTO[i]}"
+    fi
+    echo "$line${C_LABEL[i]:+ ${C_LABEL[i]}}"
+}
+
+write_config() {
+    local tmp kind i
+    mkdir -p "$(dirname "$CONF")"
+    tmp="$(mktemp "$CONF.XXXXXX")"
+    {
+        echo "# sb-agent's firewall rules. Change them with agent-net, as sb-admin:"
+        echo "#   sudo agent-net allow 10.20.0.0/16    sudo agent-net allow 10.20.1.5:8443    sudo agent-net remove RULE"
+        echo "#   sudo agent-net block 203.0.113.7     sudo agent-net block 192.168.1.1:443   agent-net status"
+        echo "# After editing this file by hand, run: sudo agent-net apply"
+        echo "#   block-network NETWORK [label]        sb-agent can't reach anything in NETWORK (or one address)"
+        echo "#   allow-network NETWORK [label]        except anything in this network: every port and protocol"
+        echo "#   allow ADDRESS PORT tcp|udp [label]   except this address (or network) and port"
+        echo "#   block ADDRESS PORT tcp|udp [label]   sb-agent can't reach this; wins over every allow"
+        echo "# A label is the rest of the line. agent-net rewrites this file and doesn't keep comments."
+        echo "# Networks found by agent-net detect are in $DETECTED_NAME."
+        for kind in block-network allow-network allow block; do
+            for i in "${!C_KIND[@]}"; do
+                if [ "${C_KIND[i]}" = "$kind" ]; then
+                    rule_line "$i"
+                fi
+            done
+        done
+    } > "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$CONF"
+}
+
+write_detected() {
+    local tmp i
+    mkdir -p "$STATE_DIR"
+    chmod 755 "$STATE_DIR"
+    tmp="$(mktemp "$DETECTED.XXXXXX")"
+    {
+        echo "# Written by agent-net detect, which $DETECT_TIMER runs at boot and hourly: networks"
+        echo "# sb-agent can't reach, found automatically. Newest first; the last $MAX_DETECTED of each family are kept, so the"
+        echo "# networks this VM used recently stay blocked. To let sb-agent reach one: sudo agent-net allow NETWORK"
+        for i in "${!D_ADDR[@]}"; do
+            echo "block-network ${D_ADDR[i]}${D_LABEL[i]:+ ${D_LABEL[i]}}"
+        done
+    } > "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$DETECTED"
+}
+
+# find_rule KIND ADDRESS [PORT PROTO]: prints the index of that rule; fails if there's none
+find_rule() {
+    local i
+    for i in "${!C_KIND[@]}"; do
+        if [ "${C_KIND[i]}" = "$1" ] && [ "${C_ADDR[i]}" = "$2" ] && [ "${C_PORT[i]}" = "${3:-}" ] \
+            && [ "${C_PROTO[i]}" = "${4:-}" ]; then
+            echo "$i"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# add_rule KIND ADDRESS PORT PROTO LABEL SET_LABEL: adds the rule unless it's there; SET_LABEL true
+# (re)labels it, false keeps the label it has
+add_rule() {
+    local i
+    if i="$(find_rule "$1" "$2" "$3" "$4")"; then
+        if [ "$6" = true ]; then
+            C_LABEL[i]="$5"
+        fi
+        return 0
+    fi
+    C_KIND+=("$1"); C_ADDR+=("$2"); C_PORT+=("$3"); C_PROTO+=("$4"); C_LABEL+=("$5")
+}
+
+# delete_rule KIND ADDRESS PORT PROTO: removes the rule, every copy of it if the file has it more
+# than once (e.g. edited by hand, or --allow given twice to setup); fails if it wasn't there
+delete_rule() {
+    local i found=1
+    while i="$(find_rule "$1" "$2" "$3" "$4")"; do
+        unset 'C_KIND[i]' 'C_ADDR[i]' 'C_PORT[i]' 'C_PROTO[i]' 'C_LABEL[i]'
+        found=0
+    done
+    return "$found"
+}
+
+# rule_text ADDRESS [PORT PROTO]: the rule as you'd type it: 10.20.0.0/16, 10.20.1.5:8443,
+# 10.20.1.5:53/udp, [fd00::5]:8443
+rule_text() {
+    local text="$1"
+    if [ -n "${2:-}" ]; then
+        if [[ "$1" == *:* ]]; then text="[$1]"; fi
+        text+=":$2"
+        if [ "$3" = udp ]; then text+="/udp"; fi
+    fi
+    echo "$text"
+}
+
+# Sets NETWORKS (blocked networks, detected ones included), ALLOW_NETS, ALLOWS and BLOCKS (entries
+# "ADDRESS PORT PROTO") from the C_ and D_ arrays
+collect_rules() {
+    local i
+    NETWORKS=(); ALLOW_NETS=(); ALLOWS=(); BLOCKS=()
+    for i in "${!C_KIND[@]}"; do
+        case "${C_KIND[i]}" in
+            block-network) NETWORKS+=("${C_ADDR[i]}") ;;
+            allow-network) ALLOW_NETS+=("${C_ADDR[i]}") ;;
+            allow) ALLOWS+=("${C_ADDR[i]} ${C_PORT[i]} ${C_PROTO[i]}") ;;
+            block) BLOCKS+=("${C_ADDR[i]} ${C_PORT[i]} ${C_PROTO[i]}") ;;
+        esac
+    done
+    NETWORKS+=("${D_ADDR[@]}")
+}
+
+# --- iptables ---
+
+# Sets AGENT_UIDS to sb-agent's UID and the subordinate UID ranges (/etc/subuid) its rootless
+# containers and user namespaces run as. The owner match sees those as different users: a container
+# process that isn't root inside the container, with --network=host, would get past a match on
+# sb-agent's UID alone.
+agent_uids() {
+    local uid name start count
+    uid="$(id -u "$AGENT_USER" 2>/dev/null)" || die "user $AGENT_USER doesn't exist"
+    AGENT_UIDS=("$uid")
+    if [ -r "$SUBUID" ]; then
+        while IFS=: read -r name start count || [ -n "$name" ]; do
+            if [[ ("$name" == "$AGENT_USER" || "$name" == "$uid") && "$start" =~ ^[0-9]+$ && "$count" =~ ^[1-9][0-9]*$ ]]; then
+                AGENT_UIDS+=("$start-$((start + count - 1))")
+            fi
+        done < "$SUBUID"
+    fi
+}
+
+# Prints the iptables-restore input for IP family 4 or 6, from NETWORKS, ALLOW_NETS, ALLOWS, BLOCKS
+# and AGENT_UIDS. It replaces the contents of our chains and makes the jump to them the first rule
+# in OUTPUT, in one transaction, so there's no moment without rules.
+rules_for() {
+    local family="$1" cmd="iptables" reject="icmp-admin-prohibited" range entry addr port proto current jumps i seen
+    if [ "$family" = 6 ]; then
+        cmd="ip6tables"
+        reject="icmp6-adm-prohibited"
+    fi
+    # Read OUTPUT before printing anything: with the iptables-legacy backend, iptables-restore holds
+    # the xtables lock from *filter to COMMIT, and "iptables -S" would wait for it forever
+    current="$("$cmd" -w -S OUTPUT 2>/dev/null | grep '^-A OUTPUT ' || true)"
+    jumps="$(grep -cxF -- "-A OUTPUT -j $OUT_CHAIN" <<< "$current" || true)"
+    echo "*filter"
+    # With --noflush, declaring an existing chain empties it
+    echo ":$OUT_CHAIN - [0:0]"
+    echo ":$RULES_CHAIN - [0:0]"
+    echo ":$REJECT_CHAIN - [0:0]"
+    for range in "${AGENT_UIDS[@]}"; do
+        echo "-A $OUT_CHAIN -m owner --uid-owner $range -j $RULES_CHAIN"
+    done
+    # Blocked ports first: they win over everything else, even within the VM (127.0.0.0/8, ::1 and
+    # the VM's own addresses, which go out through lo)
+    for entry in "${BLOCKS[@]}"; do
+        read -r addr port proto <<< "$entry"
+        for addr in $(family_forms "$addr" "$family"); do
+            echo "-A $RULES_CHAIN -d $addr -p $proto --dport $port -j $REJECT_CHAIN"
+        done
+    done
+    # Traffic within the VM, and replies on connections made to sb-agent's own listeners (dev
+    # servers, podman -p forwards, ssh -R), e.g. from the host. Only replies: sb-agent's own
+    # connections are checked packet by packet, so a new block also cuts the ones already open.
+    echo "-A $RULES_CHAIN -o lo -j RETURN"
+    echo "-A $RULES_CHAIN -m conntrack --ctstate ESTABLISHED,RELATED --ctdir REPLY -j RETURN"
+    # Then the allowed exceptions: whole networks (every protocol), then addresses and ports. RETURN
+    # (not ACCEPT) leaves the packet to the rest of OUTPUT, e.g. ufw.
+    for addr in "${ALLOW_NETS[@]}"; do
+        if is_family "$addr" "$family"; then
+            echo "-A $RULES_CHAIN -d $addr -j RETURN"
+        fi
+    done
+    for entry in "${ALLOWS[@]}"; do
+        read -r addr port proto <<< "$entry"
+        if is_family "$addr" "$family"; then
+            echo "-A $RULES_CHAIN -d $addr -p $proto --dport $port -j RETURN"
+        fi
+    done
+    # Broadcast and multicast reach everything on the VM's network (the host and other VMs), whatever
+    # its address, so once any network is blocked they're dropped too: without logging, as programs
+    # send them routinely. An allow rule above can still let some through (224.0.0.251:5353/udp).
+    if [ ${#NETWORKS[@]} -gt 0 ]; then
+        if [ "$family" = 4 ]; then
+            echo "-A $RULES_CHAIN -m addrtype --dst-type BROADCAST -j DROP"
+            echo "-A $RULES_CHAIN -m addrtype --dst-type MULTICAST -j DROP"
+        else
+            echo "-A $RULES_CHAIN -d ff00::/8 -j DROP"
+        fi
+    fi
+    # Then the blocked networks, with each IPv4 one's NAT64 form in the IPv6 rules; a form the
+    # private networks already have (64:ff9b::a00:0/104) is written once
+    seen=" "
+    for entry in "${NETWORKS[@]}"; do
+        for addr in $(family_forms "$entry" "$family"); do
+            [[ "$seen" != *" $addr "* ]] || continue
+            seen="$seen$addr "
+            echo "-A $RULES_CHAIN -d $addr -j $REJECT_CHAIN"
+        done
+    done
+    # REJECT, not DROP, so connections fail within about a second ("No route to host" over IPv4,
+    # "Permission denied" over IPv6) instead of hanging for minutes
+    echo "-A $REJECT_CHAIN -m limit --limit 10/min --limit-burst 20 -j LOG --log-prefix \"$LOG_PREFIX\" --log-uid"
+    echo "-A $REJECT_CHAIN -j REJECT --reject-with $reject"
+    # The jump must come before ufw's chains, which accept new connections when ufw is enabled
+    if [ "$(head -n 1 <<< "$current")" != "-A OUTPUT -j $OUT_CHAIN" ] || [ "$jumps" -ne 1 ]; then
+        for ((i = 0; i < jumps; i++)); do
+            echo "-D OUTPUT -j $OUT_CHAIN"
+        done
+        echo "-I OUTPUT 1 -j $OUT_CHAIN"
+    fi
+    echo "COMMIT"
+}
+
+has_ipv6_rules() {
+    local entry
+    for entry in "${NETWORKS[@]}" "${ALLOW_NETS[@]}" "${BLOCKS[@]}" "${ALLOWS[@]}"; do
+        if [[ "${entry%% *}" == *:* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# apply_rules [FAMILY...]: loads NETWORKS, ALLOW_NETS, ALLOWS and BLOCKS into iptables and ip6tables
+# (or only the families given: 4, 6). Tries each, so that one failing doesn't leave the other without
+# rules, and fails if any did; APPLY_FAILED then lists those families.
+apply_rules() {
+    local family cmd failed=0 families=("$@")
+    command -v iptables-restore >/dev/null || die "iptables isn't installed: sudo apt install iptables"
+    agent_uids
+    [ "$#" -gt 0 ] || families=(4 6)
+    APPLY_FAILED=""
+    for family in "${families[@]}"; do
+        cmd="iptables-restore"
+        if [ "$family" = 6 ]; then
+            cmd="ip6tables-restore"
+            if [ ! -e "$ROOT/proc/net/if_inet6" ]; then
+                if has_ipv6_rules; then
+                    warn "IPv6 is turned off in this VM; skipping the IPv6 rules"
+                fi
+                continue
+            fi
+        fi
+        if ! rules_for "$family" | "$cmd" -w --noflush; then
+            echo "Error: $cmd couldn't load the rules" >&2
+            failed=1
+            APPLY_FAILED="${APPLY_FAILED:+$APPLY_FAILED }$family"
+        fi
+    done
+    [ "$failed" -ne 0 ] || rm -f "$PRIVATE_ONLY"
+    return "$failed"
+}
+
+# Succeeds if our rules are in force in each family: OUTPUT's first rule jumps to our chain, which
+# sends each of sb-agent's UID ranges (agent_uids) to the rules, which refuse at least one network,
+# through a chain that refuses. So an emptied or part-deleted chain fails too, after a boot that fell
+# back as well as with the full rules. Needs root.
+rules_loaded() {
+    local cmd output range
+    agent_uids
+    for cmd in iptables ip6tables; do
+        if [ "$cmd" = ip6tables ] && [ ! -e "$ROOT/proc/net/if_inet6" ]; then
+            continue
+        fi
+        output="$("$cmd" -w -S OUTPUT 2>/dev/null)" || return 1
+        [ "$(grep -m 1 '^-A ' <<< "$output")" = "-A OUTPUT -j $OUT_CHAIN" ] || return 1
+        output="$("$cmd" -w -S "$OUT_CHAIN" 2>/dev/null)" || return 1
+        for range in "${AGENT_UIDS[@]}"; do
+            grep -qxF -- "-A $OUT_CHAIN -m owner --uid-owner $range -j $RULES_CHAIN" <<< "$output" || return 1
+        done
+        output="$("$cmd" -w -S "$RULES_CHAIN" 2>/dev/null)" || return 1
+        grep -qE -- "^-A $RULES_CHAIN .*-j $REJECT_CHAIN\$" <<< "$output" || return 1
+        output="$("$cmd" -w -S "$REJECT_CHAIN" 2>/dev/null)" || return 1
+        grep -qE -- "^-A $REJECT_CHAIN -j REJECT( |\$)" <<< "$output" || return 1
+    done
+}
+
+# How many packets the firewall has refused for sb-agent since the rules were loaded, in both families
+rejected_packets() {
+    local cmd output total=0
+    for cmd in iptables ip6tables; do
+        if [ "$cmd" = ip6tables ] && [ ! -e "$ROOT/proc/net/if_inet6" ]; then
+            continue
+        fi
+        output="$("$cmd" -w -L "$REJECT_CHAIN" -n -v -x 2>/dev/null)" || return 1
+        total=$((total + $(awk '$3 == "REJECT" { sum += $1 } END { print sum + 0 }' <<< "$output")))
+    done
+    echo "$total"
+}
+
+loaded_main() {
+    [ $# -eq 0 ] || die "loaded takes no arguments"
+    require_root loaded
+    rules_loaded || exit 1
+    rejected_packets
+}
+
+# --- Keeping the rules in force: what install sets up and turns off ---
+
+systemd_running() {
+    [ -d "$ROOT/run/systemd/system" ]
+}
+
+# write_if_changed FILE CONTENT: writes CONTENT (plus a newline) to FILE, mode 644, if FILE doesn't
+# already hold it. Succeeds only if it wrote. It leaves a symlink alone, with a warning: writing
+# through a masked unit's link would change /dev/null.
+write_if_changed() {
+    if [ -L "$1" ]; then
+        warn "${1#"$ROOT"} is a symlink, so agent-net left it as it is. To have agent-net write it:" \
+            "sudo rm ${1#"$ROOT"}, then sudo agent-net install"
+        return 1
+    fi
+    if [ "$(cat "$1" 2>/dev/null)" = "$2" ]; then
+        chmod 644 "$1"
+        return 1
+    fi
+    mkdir -p "$(dirname "$1")"
+    printf '%s\n' "$2" > "$1"
+    # polkitd and systemd read these as other users, whatever the umask was
+    chmod 644 "$1"
+}
+
+# What PROXY_DROPIN holds: IPAddressDeny= for each network in NETWORKS (the block-network rules and
+# the detected networks), and each IPv4 one's NAT64 form, as sb-agent's rules have them. It leaves
+# out what the proxy's unit already blocks (FAILSAFE_NETWORKS, the same list), and a block of every
+# address (0.0.0.0/0, ::/0): the proxy needs the internet to reach the providers. Blocked ports
+# aren't in it, as IPAddressDeny= takes no ports. It has no empty IPAddressDeny=, which would clear
+# the unit's list, and no IPAddressAllow=, so an allow set with systemctl set-property still wins.
+proxy_dropin() {
+    local entry family addr seen=" ${FAILSAFE_NETWORKS[*]} "
+    echo "# Written by agent-net: the networks sb-agent's firewall blocks, so that the LLM proxy can't"
+    echo "# reach them either (docs/llm-proxy.md). They come from $CONF_NAME and"
+    echo "# $DETECTED_NAME, and agent-net writes this file again whenever it loads them."
+    echo "# $PROXY_SERVICE blocks the private networks itself. Blocked ports aren't here, and"
+    echo "# neither is a block of every address. To let the proxy reach one address anyway:"
+    echo "#   sudo systemctl set-property ${PROXY_SERVICE%.service} IPAddressAllow=ADDRESS"
+    echo "[Service]"
+    for entry in "${NETWORKS[@]}"; do
+        [[ ! "$entry" =~ /0+$ ]] || continue
+        for family in 4 6; do
+            for addr in $(family_forms "$entry" "$family"); do
+                [[ "$seen" != *" $addr "* ]] || continue
+                seen="$seen$addr "
+                echo "IPAddressDeny=$addr"
+            done
+        done
+    done
+}
+
+# Writes PROXY_DROPIN from NETWORKS. If it changed and systemd is running, daemon-reload makes
+# systemd use it. That also updates a running service's IP filter: on a reload, systemd builds each
+# running unit's cgroup BPF filter again from its settings (unit_deserialize_state in systemd's
+# source). So the proxy needn't restart. It's written even when the proxy isn't installed: a drop-in
+# for a unit that doesn't exist does nothing until the unit is there. It always succeeds, so a
+# problem here never stops sb-agent's own rules loading.
+update_proxy_filter() {
+    if write_if_changed "$PROXY_DROPIN" "$(proxy_dropin)" && systemd_running; then
+        systemctl daemon-reload || warn "systemctl daemon-reload failed, so the LLM proxy may not" \
+            "block the networks in ${PROXY_DROPIN#"$ROOT"} yet. Run it again: sudo systemctl daemon-reload"
+    fi
+    return 0
+}
+
+# Stops sb-agent changing the network settings. Its desktop session could otherwise add a VPN or
+# WireGuard connection in NetworkManager, whose tunnel traffic belongs to root or the kernel, not
+# sb-agent, so the rules wouldn't see it. The rule is keyed on the sudo group, not on sb-agent's
+# name. A rootless container's UIDs have no name and no groups, so a rule on the name would miss
+# them.
+install_polkit_rule() {
+    write_if_changed "$POLKIT_RULE" "// Written by agent-net install: only the sudo group can change the network settings. So
+// $AGENT_USER and its rootless containers' UIDs can't, e.g. add a VPN that would get around its
+// firewall rules
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf(\"org.freedesktop.NetworkManager.\") === 0 && !subject.isInGroup(\"sudo\")) {
+        return polkit.Result.NO;
+    }
+});" || true
+}
+
+# Turns off DEPUTY_UNITS, which would reach the network for sb-agent past its
+# rules: masks them, so nothing starts them (not D-Bus or socket activation, nor a package
+# upgrade), and stops them if they're running. Only install does this, so a later apply or change
+# doesn't turn them off again after sb-admin turned one back on. Fails if it couldn't mask them.
+turn_off_deputies() {
+    if ! systemctl mask --quiet "${DEPUTY_UNITS[@]}"; then
+        warn "couldn't turn off $DEPUTY_NAMES (above), which would reach the network for" \
+            "$AGENT_USER past its rules. Turn them off with: sudo systemctl mask --now ${DEPUTY_UNITS[*]}"
+        return 1
+    fi
+    if systemd_running && ! systemctl stop "${DEPUTY_UNITS[@]}"; then
+        warn "couldn't stop $DEPUTY_NAMES (above); they stay off from the next boot"
+    fi
+    if [ -e "$PACKAGEKIT_APT_HOOK" ] && ! dpkg-divert --quiet --local --rename \
+            --divert "$PACKAGEKIT_APT_HOOK.disabled" --add "$PACKAGEKIT_APT_HOOK"; then
+        warn "couldn't move PackageKit's apt hook aside, so apt prints a PackageKit error after each run (harmless)"
+    fi
+}
+
+# Prints the DEPUTY_UNITS that aren't turned off: neither masked nor missing, or still running, as
+# masking stops nothing. No answer from systemctl counts as on: a missing unit gets not-found.
+deputies_on() {
+    local unit state
+    for unit in "${DEPUTY_UNITS[@]}"; do
+        state="$(systemctl is-enabled "$unit" 2>/dev/null)" || true
+        case "$state" in
+            masked|masked-runtime|not-found)
+                systemctl is-active --quiet "$unit" || continue ;;
+        esac
+        echo "$unit"
+    done
+}
+
+deputies_main() {
+    local on
+    [ $# -eq 0 ] || die "deputies takes no arguments"
+    on="$(deputies_on)"
+    [ -z "$on" ] || { echo "$on"; return 1; }
+}
+
+# Loads the rules at every boot, before the network comes up (ordered like ufw's own service). After
+# nftables.service and netfilter-persistent.service too, if someone turns them on: each would empty
+# the tables, these rules with them.
+service_unit() {
+    cat <<EOF
+[Unit]
+Description=Firewall rules for $AGENT_USER ($CONF_NAME)
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+After=local-fs.target ufw.service nftables.service netfilter-persistent.service
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$AGENT_NET apply --boot
+# No time limit: a timeout would kill this before its fallback runs, and the network
+# would come up with no rules. A hang holds up the network and logins instead, which is safe.
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+detect_service_unit() {
+    cat <<EOF
+[Unit]
+Description=Detect this network's public addresses for $AGENT_USER's firewall
+Wants=network-online.target
+After=network-online.target $SERVICE
+
+[Service]
+Type=oneshot
+ExecStart=$AGENT_NET detect
+TimeoutStartSec=120
+EOF
+}
+
+# At boot (once the network is up: the service waits for network-online.target) and hourly, so that
+# after a VPN goes off, the router's real public address is blocked within the hour; a run missed
+# while the VM was off is caught up at the next boot
+detect_timer_unit() {
+    cat <<EOF
+[Unit]
+Description=Detect this network's public addresses for $AGENT_USER's firewall, at boot and hourly
+
+[Timer]
+OnBootSec=1min
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+popup_autostart() {
+    cat <<EOF
+[Desktop Entry]
+Type=Application
+Name=$POPUP_TITLE
+Comment=At $ADMIN_USER's login: what $AGENT_USER's firewall blocks, and how to change it
+Exec=$AGENT_NET popup
+Terminal=false
+NoDisplay=true
+OnlyShowIn=XFCE;
+EOF
+}
+
+# Connections sb-agent set up for itself (e.g. a VPN) before the polkit rule existed would still
+# connect. NetworkManager saves them as permissions=user:NAME:; (in memory ones under /run).
+warn_user_connections() {
+    local own
+    own="$(grep -lsE "^permissions=(.*;)?user:$AGENT_USER(:[^;]*)?(;|\$)" \
+        "${NM_CONNECTION_DIRS[0]}"/* "${NM_CONNECTION_DIRS[1]}"/* 2>/dev/null || true)"
+    if [ -n "$own" ]; then
+        warn "$AGENT_USER set up these network connections for itself, e.g. a VPN that would get" \
+            "around the rules. Delete the ones you don't want with: sudo nmcli connection delete NAME"
+        echo "  ${own//$'\n'/$'\n'  }" >&2
+    fi
+}
+
+# Stops BLOCKED_MODULES loading at all: for a socket, by name, or for another module. One already
+# loaded stays until the VM restarts.
+install_module_block() {
+    local module text="# Written by agent-net install: these send past $AGENT_USER's firewall"
+    for module in "${BLOCKED_MODULES[@]}"; do
+        text+=$'\n'"install $module /bin/false"
+    done
+    write_if_changed "$MODPROBE_CONF" "$text" || true
+}
+
+# Sets up what keeps the rules in force: writes the files (docs/firewall.md, "Files and logs", lists
+# them) and enables sb-agent-net.service. Starts nothing, and leaves the timer as it is: only
+# install turns it on (enable_detect_timer), so turning it off by hand lasts through allow, block,
+# remove and apply. Safe to run again; also works in the installer's chroot (no running systemd).
+ensure_installed() {
+    local changed=false
+    install_polkit_rule
+    install_module_block
+    if write_if_changed "$UNIT_DIR/$SERVICE" "$(service_unit)"; then changed=true; fi
+    if write_if_changed "$UNIT_DIR/$DETECT_SERVICE" "$(detect_service_unit)"; then changed=true; fi
+    if write_if_changed "$UNIT_DIR/$DETECT_TIMER" "$(detect_timer_unit)"; then changed=true; fi
+    write_if_changed "$POPUP_AUTOSTART" "$(popup_autostart)" || true
+    mkdir -p "$STATE_DIR"
+    chmod 755 "$STATE_DIR"
+    if [ "$changed" = true ] && systemd_running; then
+        # In a chroot systemctl ignores this (and enable below works offline)
+        systemctl daemon-reload || warn "systemctl daemon-reload failed; run it again: sudo systemctl daemon-reload"
+    fi
+    if ! systemctl is-enabled --quiet "$SERVICE" 2>/dev/null; then
+        systemctl enable --quiet "$SERVICE" \
+            || die "couldn't enable $SERVICE (above), so sb-agent's firewall won't be set up at boot"
+    fi
+    if [ ! -x "$ROOT$AGENT_NET" ]; then
+        warn "$AGENT_NET is missing, so nothing loads the rules at boot, and $AGENT_USER can reach" \
+            "every network. Install this script there: sudo install -m 755 agent-net $AGENT_NET"
+    fi
+    if [ ! -f "$ROOT/usr/local/lib/sandbox-vm/netrule.py" ]; then
+        warn "/usr/local/lib/sandbox-vm/netrule.py is missing, so the rules can't be loaded at boot," \
+            "and only $FALLBACK_BLOCKED, will be blocked for $AGENT_USER. Install it there (mode 644)."
+    fi
+    warn_user_connections
+}
+
+# Turns sb-agent-net-detect.timer on: enabled, and started now when systemd is running (in the
+# installer's chroot it isn't, and the timer starts at the first boot). Only install does this.
+enable_detect_timer() {
+    local now=""
+    if systemd_running; then now=--now; fi
+    systemctl enable --quiet ${now:+"$now"} "$DETECT_TIMER" \
+        || die "couldn't turn on $DETECT_TIMER (above), so the VM won't notice a new network's public address"
+}
+
+# Started too, or again after it failed (e.g. a boot that fell back), so its state shows the rules are
+# loaded. They already are; loading them again changes nothing.
+start_service_if_inactive() {
+    if systemd_running && [ -x "$ROOT$AGENT_NET" ] && ! systemctl is-active --quiet "$SERVICE"; then
+        systemctl restart "$SERVICE" || warn "$SERVICE failed to start; see: systemctl status $SERVICE"
+    fi
+}
+
+# Loads the rules files (already checked) through sb-agent-net.service, so its state (failed after a
+# boot that fell back) follows what's loaded; or directly if it isn't set up
+load_rules() {
+    if systemd_running && [ -f "$UNIT_DIR/$SERVICE" ] && [ -x "$ROOT$AGENT_NET" ]; then
+        systemctl restart "$SERVICE" && return 0
+        die "couldn't load the rules, so $(fallback_blocked), may be blocked for $AGENT_USER instead;" \
+            "see: systemctl status $SERVICE"
+    fi
+    collect_rules
+    update_proxy_filter
+    apply_rules || die "couldn't load the rules (above)"
+    warn "$SERVICE isn't set up, so these rules last only until the next boot. Set it up with:" \
+        "sudo agent-net install"
+}
+
+# Applies the rules in the C_ and D_ arrays and saves the C_ ones to $CONF. If they can't be
+# applied, reloads the saved rules and leaves $CONF unchanged.
+commit_changes() {
+    collect_rules
+    if ! apply_rules; then
+        echo "Restoring the previous rules from $CONF" >&2
+        read_config
+        collect_rules
+        apply_rules || echo "Error: restoring them failed too; check: sudo agent-net status" >&2
+        exit 1
+    fi
+    write_config
+    update_proxy_filter
+    ensure_installed
+    start_service_if_inactive
+}
+
+# --- What status and the popup show ---
+
+# The text is built as REPORT lines, "TAG<TAB>TEXT[<TAB>TEXT]", then shown in a terminal or zenity:
+# H heading, R rule and what it is, C command and what it does, P paragraph, B blank line
+REPORT=()
+add_heading() { REPORT+=("H"$'\t'"$1"); }
+add_row() { REPORT+=("R"$'\t'"$1"$'\t'"$2"); }
+add_command() { REPORT+=("C"$'\t'"$1"$'\t'"$2"); }
+add_text() { REPORT+=("P"$'\t'"$*"); }
+add_blank() { REPORT+=("B"); }
+
+# described LABEL TEXT...: "TEXT (LABEL)", or TEXT without a label
+described() {
+    local label="$1"
+    shift
+    echo "$*${label:+ ($label)}"
+}
+
+# Whether the firewall is on, from sb-agent-net.service's state (and, as root, iptables), and whether
+# DEPUTY_UNITS are off. RULES_READ false: the rules files couldn't be read, so NETWORKS and
+# BLOCKS don't say what's blocked.
+report_state() {
+    local service loaded=unknown deputies blocking
+    service="$(systemctl is-active "$SERVICE" 2>/dev/null)" || true
+    if is_root; then
+        if rules_loaded; then loaded=yes; else loaded=no; fi
+    fi
+    case "$service:$loaded" in
+        *:no)
+            add_text "sb-agent's firewall is OFF: its rules aren't loaded, so sb-agent can reach every" \
+                "network. Load them: sudo agent-net apply" ;;
+        failed:yes)
+            add_text "sb-agent's firewall FAILED to load its rules at boot, so it blocks $(fallback_blocked)," \
+                "for sb-agent instead. The allowed exceptions don't work. Find out why:" \
+                "sudo journalctl -b -u $SERVICE; then load them: sudo agent-net apply" ;;
+        failed:*)
+            add_text "sb-agent's firewall FAILED to load its rules at boot. It should be blocking" \
+                "$(fallback_blocked), for sb-agent instead, but only root can check: sudo agent-net status." \
+                "Find out why: sudo journalctl -b -u $SERVICE; then load them: sudo agent-net apply" ;;
+        active:*|*:yes)
+            # Without root it can't look at the rules, so it can't say they're on
+            if [ "$loaded" = yes ]; then
+                blocking="sb-agent's firewall is ON: sb-agent, and the containers and emulators it runs, can't reach the networks below."
+            else
+                blocking="sb-agent's firewall service is running, and sb-agent, and the containers and emulators it runs, can't reach the networks below if its rules are loaded. Only root can see that: sudo agent-net status."
+            fi
+            if [ "$RULES_READ" = true ] && [ ${#NETWORKS[@]} -eq 0 ] && [ ${#BLOCKS[@]} -eq 0 ]; then
+                add_text "sb-agent's firewall is on but blocks nothing: sb-agent can reach every network." \
+                    "To block your local networks: sudo agent-net block --private"
+            elif deputies="$(deputies_on)" && [ -z "$deputies" ]; then
+                add_text "$blocking sb-admin, root and system services aren't filtered:" \
+                    "sb-agent's DNS lookups still go out through systemd-resolved, and $DEPUTY_NAMES," \
+                    "which would reach your LAN for it, are off."
+            else
+                add_text "$blocking sb-admin, root and system services aren't filtered:" \
+                    "sb-agent's DNS lookups still go out through systemd-resolved, and $DEPUTY_NAMES" \
+                    "aren't turned off (${deputies//$'\n'/ }), so sb-agent can have them reach your LAN and" \
+                    "the host past these rules. Turn them off: sudo agent-net install (this also turns on" \
+                    "$DETECT_TIMER)"
+            fi ;;
+        *)
+            add_text "sb-agent's firewall is OFF: $SERVICE hasn't loaded its rules (${service:-not set up})," \
+                "so sb-agent may reach every network. Load them: sudo agent-net apply" ;;
+    esac
+}
+
+# public_ipv6_note: a note when detect's last IPv6 lookup failed though the VM had IPv6
+public_ipv6_note() {
+    local result="" date=""
+    { read -r result date _ < "$LAST_LOOKUP6"; } 2>/dev/null || true
+    [ "$result" = failed ] || return 0
+    [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || date=""
+    echo "Note: the last lookup of this network's public IPv6 address failed${date:+ ($date)}, though" \
+        "this VM has IPv6. If the host has moved since, its new IPv6 network may NOT be blocked:" \
+        "block it (sudo agent-net block 2001:db8:1::/48, with your /48), or detect it again: sudo agent-net detect"
+}
+
+# The note under the blocked networks when this network's public IPv4 address may not be blocked:
+# no public IPv4 address or network is blocked at all, or detect's last lookup failed (e.g. on a
+# network that filters the lookup services, after the host moved there)
+public_ipv4_note() {
+    local result="" date="" network ipv4=() fix
+    if [ -f "$LAST_LOOKUP" ]; then
+        { read -r result date _ < "$LAST_LOOKUP"; } 2>/dev/null || true
+    fi
+    [ "$result" != found ] || return 0
+    [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || date=""
+    for network in "${NETWORKS[@]}"; do
+        if is_family "$network" 4; then
+            ipv4+=("$network")
+        fi
+    done
+    fix="find it on your router's status page (or on the host: curl -4 https://api.ipify.org) and"
+    fix+=" block it: sudo agent-net block A.B.C.D. Or detect it again: sudo agent-net detect"
+    if [ ${#ipv4[@]} -eq 0 ] || ! netrule any-global "${ipv4[@]}" 2>/dev/null; then
+        echo "Note: this network's public IPv4 address hasn't been detected, so it is NOT blocked, and" \
+            "sb-agent may reach your router through it: $fix"
+    elif [ "$result" = failed ]; then
+        echo "Note: the last lookup of this network's public IPv4 address failed${date:+ ($date)}. If it" \
+            "isn't listed above (e.g. the host has moved to another network since), it is NOT blocked:" \
+            "$fix"
+    fi
+}
+
+# The blocked networks first, then the blocked ports, then the allowed exceptions
+report_rules() {
+    local i note
+    if [ ${#NETWORKS[@]} -eq 0 ] && [ ${#BLOCKS[@]} -eq 0 ] && [ ${#ALLOW_NETS[@]} -eq 0 ] \
+        && [ ${#ALLOWS[@]} -eq 0 ]; then
+        add_heading "No rules: sb-agent can reach every network."
+        return 0
+    fi
+    if [ ${#NETWORKS[@]} -gt 0 ]; then
+        add_heading "Blocked for sb-agent, every port and protocol:"
+        for i in "${!C_KIND[@]}"; do
+            if [ "${C_KIND[i]}" = block-network ]; then
+                add_row "${C_ADDR[i]}" "${C_LABEL[i]}"
+            fi
+        done
+        for i in "${!D_ADDR[@]}"; do
+            add_row "${D_ADDR[i]}" "${D_LABEL[i]}"
+        done
+        add_row "broadcast, multicast" "dropped while any network is blocked"
+        note="$(public_ipv4_note)"
+        if [ -n "$note" ]; then
+            add_text "$note"
+        fi
+        note="$(public_ipv6_note)"
+        if [ -n "$note" ]; then
+            add_text "$note"
+        fi
+    fi
+    if [ ${#BLOCKS[@]} -gt 0 ]; then
+        add_heading "Blocked ports, which win over every allowed exception:"
+        for i in "${!C_KIND[@]}"; do
+            if [ "${C_KIND[i]}" = block ]; then
+                add_row "$(rule_text "${C_ADDR[i]}" "${C_PORT[i]}" "${C_PROTO[i]}")" \
+                    "$(described "${C_LABEL[i]}" "${C_PROTO[i]^^}")"
+            fi
+        done
+    fi
+    if [ ${#ALLOW_NETS[@]} -gt 0 ] || [ ${#ALLOWS[@]} -gt 0 ]; then
+        # Broad (networks) first, then narrow (ports), as $CONF keeps them
+        add_heading "Allowed exceptions:"
+        for i in "${!C_KIND[@]}"; do
+            if [ "${C_KIND[i]}" = allow-network ]; then
+                add_row "${C_ADDR[i]}" "$(described "${C_LABEL[i]}" "every port and protocol")"
+            fi
+        done
+        for i in "${!C_KIND[@]}"; do
+            if [ "${C_KIND[i]}" = allow ]; then
+                add_row "$(rule_text "${C_ADDR[i]}" "${C_PORT[i]}" "${C_PROTO[i]}")" \
+                    "$(described "${C_LABEL[i]}" "${C_PROTO[i]^^}")"
+            fi
+        done
+    elif [ ${#NETWORKS[@]} -gt 0 ]; then
+        add_heading "Allowed exceptions: none"
+    fi
+}
+
+# How to change the rules, the VPN caveat, and sb-admin
+report_help() {
+    add_blank
+    add_heading "To let sb-agent reach more (as sb-admin):"
+    add_command "sudo agent-net allow 10.20.0.0/16" "broadly: a whole network, every port and protocol"
+    add_command "sudo agent-net allow 10.20.1.5" "one address, every port"
+    add_command "sudo agent-net allow 10.20.1.5:8443" "narrowly: one address and TCP port"
+    add_command "sudo agent-net allow 10.20.1.5:53/udp" "a UDP port"
+    add_command "sudo agent-net allow [fd00::5]:8443" "IPv6, with the address in brackets"
+    add_heading "To block more, or undo a rule:"
+    add_command "sudo agent-net block 198.51.100.7" "an address or network"
+    add_command "sudo agent-net block 192.168.1.1:443" "one port, even where it's allowed"
+    add_command "sudo agent-net remove 10.20.1.5:8443" "delete a rule, written as listed above"
+    if [ "$1" = popup ]; then
+        add_command "agent-net status" "all this again; with sudo, also what's loaded and blocked attempts"
+    fi
+    add_blank
+    add_text "VPN: this network's public IPv4 and IPv6 addresses are looked up at boot and hourly (after moving the" \
+        "host to another network: sudo agent-net detect). If this VM's traffic leaves through a VPN," \
+        "the detected public IP is the VPN's: block your router's real public IP with:" \
+        "sudo agent-net block A.B.C.D"
+    add_blank
+    add_text "Never run AI agents or AI apps as sb-admin: it has sudo and the firewall doesn't apply to" \
+        "it. Use sb-agent."
+}
+
+# report_all MODE (status or popup): the whole notice, from the rules files; says so if it can't
+# read them
+report_all() {
+    local problem line
+    REPORT=()
+    RULES_READ=true
+    if ! problem="$( (read_config && read_detected) 2>&1 >/dev/null)"; then
+        RULES_READ=false
+        NETWORKS=(); ALLOW_NETS=(); ALLOWS=(); BLOCKS=()
+    else
+        read_config
+        read_detected
+        collect_rules
+    fi
+    report_state
+    add_blank
+    if [ "$RULES_READ" = false ]; then
+        add_text "Couldn't read sb-agent's firewall rules:"
+        while IFS= read -r line; do
+            add_text "  $line"
+        done <<< "$problem"
+        add_text "Fix $CONF_NAME, then run: sudo agent-net apply"
+    else
+        report_rules
+    fi
+    report_help "$1"
+}
+
+# The widths of the R and C columns: the longest entry, up to a limit
+report_widths() {
+    local line tag a
+    ROW_WIDTH=0
+    COMMAND_WIDTH=0
+    for line in "${REPORT[@]}"; do
+        IFS=$'\t' read -r tag a _ <<< "$line"
+        if [ "$tag" = R ] && [ ${#a} -le 30 ] && [ ${#a} -gt "$ROW_WIDTH" ]; then
+            ROW_WIDTH=${#a}
+        elif [ "$tag" = C ] && [ ${#a} -le 44 ] && [ ${#a} -gt "$COMMAND_WIDTH" ]; then
+            COMMAND_WIDTH=${#a}
+        fi
+    done
+}
+
+# Prints REPORT for a terminal
+render_plain() {
+    local line tag a b width
+    report_widths
+    for line in "${REPORT[@]}"; do
+        IFS=$'\t' read -r tag a b <<< "$line"
+        case "$tag" in
+            H) echo "$a" ;;
+            R|C)
+                width="$ROW_WIDTH"
+                [ "$tag" = R ] || width="$COMMAND_WIDTH"
+                if [ -n "$b" ]; then
+                    printf '  %-*s  %s\n' "$width" "$a" "$b"
+                else
+                    printf '  %s\n' "$a"
+                fi ;;
+            P) fold -s -w 100 <<< "$a" | sed 's/ *$//' ;;
+            B) echo ;;
+        esac
+    done
+}
+
+# markup_escape TEXT: TEXT for zenity's Pango markup, which also turns \n into a line break
+markup_escape() {
+    local text="$1"
+    text="${text//\\/\\\\}"
+    text="${text//&/\&amp;}"
+    text="${text//</\&lt;}"
+    text="${text//>/\&gt;}"
+    printf '%s' "$text"
+}
+
+# Prints REPORT as Pango markup for zenity: headings bold, rules and commands in a fixed-width font
+# so they line up
+render_markup() {
+    local line tag a b width
+    report_widths
+    for line in "${REPORT[@]}"; do
+        IFS=$'\t' read -r tag a b <<< "$line"
+        case "$tag" in
+            H) echo "<b>$(markup_escape "$a")</b>" ;;
+            R|C)
+                width="$ROW_WIDTH"
+                [ "$tag" = R ] || width="$COMMAND_WIDTH"
+                echo "<tt>  $(markup_escape "$(printf '%-*s' "$width" "$a")")  </tt>$(markup_escape "$b")" ;;
+            P) markup_escape "$a"; echo ;;
+            B) echo ;;
+        esac
+    done
+}
+
+# The VM's default gateway is the host, which is on your LAN too, and the VM's network (with its
+# IPv6 link-local addresses, fe80::/10) also reaches any other VMs on the host. Says so while
+# sb-agent can reach any of them.
+gateway_note() {
+    local route gateway device subnet missing=()
+    # "default via 192.168.122.1 dev enp1s0 ...": the words after via and dev (a route without a
+    # gateway, e.g. through a tunnel, has no via)
+    route="$(ip -4 route show default 2>/dev/null | awk '{
+        for (i = 1; i < NF; i++) { if ($i == "via") gw = $(i + 1); if ($i == "dev") dev = $(i + 1) }
+        if (gw != "" && !done) { print gw, dev; done = 1 } }')" || true
+    read -r gateway device <<< "$route"
+    if [ -n "$gateway" ] && ! covered "$gateway" "${NETWORKS[@]}"; then
+        subnet="$(netrule network-of "$(ip -4 -o addr show dev "$device" scope global 2>/dev/null | awk 'NR == 1 {print $4}')" 2>/dev/null)" \
+            || subnet="$gateway"
+        missing+=("$subnet")
+    fi
+    if ! covered fe80::/10 "${NETWORKS[@]}"; then
+        missing+=(fe80::/10)
+    fi
+    if [ ${#missing[@]} -gt 0 ]; then
+        echo "Note: sb-agent can still reach the host or other VMs on it through this VM's own network." \
+            "To block that: sudo agent-net block ${missing[*]}"
+    fi
+}
+
+# Blocking only IPv4 networks leaves the same devices reachable over IPv6
+ipv6_note() {
+    local network
+    for network in "${NETWORKS[@]}"; do
+        if [[ "$network" == *:* ]]; then
+            return 0
+        fi
+    done
+    echo "Note: no IPv6 networks are blocked, but your devices have IPv6 addresses too. Block the" \
+        "private ones with: sudo agent-net block --private"
+}
+
+# --- Commands ---
+
+status_main() {
+    local cmd enabled active timer blocked notes=""
+    [ $# -eq 0 ] || die "status takes no arguments"
+    report_all status
+    render_plain
+    if [ ${#NETWORKS[@]} -gt 0 ]; then
+        notes="$(gateway_note; ipv6_note)"
+    fi
+    if [ -n "$notes" ]; then
+        echo ""
+        echo "$notes"
+    fi
+    if ! is_root; then
+        echo ""
+        echo "Run it with sudo to also see what's loaded in iptables and the latest blocked attempts."
+    else
+        warn_user_connections
+        for cmd in iptables ip6tables; do
+            echo ""
+            echo "== Loaded in $cmd (packets and bytes since the rules were last loaded)"
+            if "$cmd" -w -n -L "$RULES_CHAIN" >/dev/null 2>&1; then
+                "$cmd" -w -n -v -L "$RULES_CHAIN"
+            else
+                echo "  not loaded"
+            fi
+        done
+    fi
+    echo ""
+    enabled="$(systemctl is-enabled "$SERVICE" 2>/dev/null)" || true
+    active="$(systemctl is-active "$SERVICE" 2>/dev/null)" || true
+    echo "== $SERVICE (loads the rules at boot): ${enabled:-not set up}, ${active:-inactive}"
+    if [ "$active" = failed ]; then
+        echo "  It couldn't load the rules, so $(fallback_blocked),"
+        echo "  may be blocked for $AGENT_USER instead. Nothing is allowed."
+        echo "  See why: journalctl -b -u $SERVICE. Fix $CONF_NAME, then run: sudo agent-net apply"
+    fi
+    enabled="$(systemctl is-enabled "$DETECT_TIMER" 2>/dev/null)" || true
+    active="$(systemctl is-active "$DETECT_TIMER" 2>/dev/null)" || true
+    echo "== $DETECT_TIMER (detects this network's public addresses at boot and hourly): ${enabled:-not set up}, ${active:-inactive}"
+    timer="$(systemctl list-timers --all --no-pager "$DETECT_TIMER" 2>/dev/null | grep -F "$DETECT_TIMER")" || true
+    if [ -n "$timer" ]; then
+        echo "  $timer"
+    fi
+    if systemctl is-failed --quiet "$DETECT_SERVICE" 2>/dev/null; then
+        echo "  Its last run failed; see why: journalctl -u $DETECT_SERVICE"
+    fi
+    if is_root; then
+        echo ""
+        echo "== Latest blocked attempts, newest first (journalctl -k -g '$LOG_PREFIX')"
+        blocked="$(journalctl -k -q --no-pager -r -n 10 -g "$LOG_PREFIX" 2>/dev/null)" || true
+        echo "${blocked:-  none since boot}"
+    fi
+}
+
+# clean_label TEXT: TEXT as a label (one line, single spaces); dies if it can't be one
+clean_label() {
+    local words=()
+    if [[ "$1" == *"#"* ]]; then
+        die "a label can't contain '#', which starts a comment in $CONF_NAME"
+    fi
+    if [[ "$1" == *[[:cntrl:]]* ]]; then
+        die "a label must be one line of text"
+    fi
+    read -r -a words <<< "$1"
+    # printf, not echo, which would take a label such as "-n" or "-e" as its own option
+    printf '%s\n' "${words[*]}"
+}
+
+# allow, block and remove run in these steps, which share change_main's local variables (a bash
+# function sees its caller's):
+#   action, label, set_label, private, rules     what the command line asked for
+#   kinds, addrs, ports, protos, labels          the rules to change, one entry each
+#   unblocked, unallowed                         rules that an allow or a block took the place of
+
+# change_read_options ARGS...: reads the command line, stopping if it doesn't make sense
+change_read_options() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            -l|--label)
+                [ $# -ge 2 ] || die "$1 needs the label's text, e.g. $1 'build server'"
+                label="$2"; set_label=true; shift 2 ;;
+            --label=*) label="${1#--label=}"; set_label=true; shift ;;
+            --private) private=true; shift ;;
+            --) shift; rules+=("$@"); break ;;
+            -?*) die "unknown option '$1' (see: agent-net --help)" ;;
+            *) rules+=("$1"); shift ;;
+        esac
+    done
+    if [ "$private" = true ] && [ "$action" = allow ]; then
+        die "--private works with block and remove: allowing every private network would open your LAN" \
+            "to sb-agent. Allow the networks you need instead, e.g. sudo agent-net allow 10.20.0.0/16"
+    fi
+    if [ "$set_label" = true ] && [ "$action" = remove ]; then
+        die "--label works with allow and block"
+    fi
+    if [ ${#rules[@]} -eq 0 ] && [ "$private" = false ]; then
+        echo "Error: give at least one RULE: a network (10.20.0.0/16, 10.20.1.5) or ADDRESS:PORT" \
+            "(10.20.1.5:8443, 10.20.1.5:53/udp, [fd00::5]:8443)" >&2
+        echo "" >&2
+        usage >&2
+        exit 2
+    fi
+    if [ "$set_label" = true ]; then
+        label="$(clean_label "$label")" || exit 1
+    fi
+}
+
+# change_check_rules: fills in kinds, addrs, ports, protos and labels. It checks every rule, so nothing
+# changes if any of them is wrong.
+change_check_rules() {
+    local arg line kind addr port proto rest
+    for arg in "${rules[@]}"; do
+        # netrule.py says what's wrong with the rule. A remove is read as a block, which takes every
+        # rule an allow takes, and also every address (0.0.0.0/0).
+        line="$(netrule rule "${action/remove/block}" "$arg")" || exit 2
+        read -r kind addr port proto <<< "$line"
+        kinds+=("$kind"); addrs+=("$addr"); ports+=("${port:-}"); protos+=("${proto:-}"); labels+=("$label")
+    done
+    if [ "$private" = true ]; then
+        while IFS=$'\t' read -r addr rest; do
+            kinds+=(block-network); addrs+=("$addr"); ports+=(""); protos+=("")
+            if [ "$set_label" = true ]; then labels+=("$label"); else labels+=("$rest"); fi
+        done <<< "$(netrule private)"
+    fi
+}
+
+# change_edit_rules: makes the changes in the rules read from the file (read_config), stopping if
+# there's nothing to change
+change_edit_rules() {
+    local i found kind addr port proto opposite removed
+    found=0
+    for i in "${!kinds[@]}"; do
+        kind="${kinds[i]}"; addr="${addrs[i]}"; port="${ports[i]}"; proto="${protos[i]}"
+        case "$kind" in
+            allow-network) opposite=block-network ;;
+            block-network) opposite=allow-network ;;
+            allow) opposite=block ;;
+            block) opposite=allow ;;
+        esac
+        if [ "$action" = remove ]; then
+            # Whichever of the allow and block rules for it there are
+            removed=0
+            if delete_rule "$kind" "$addr" "$port" "$proto"; then removed=$((removed + 1)); fi
+            if delete_rule "$opposite" "$addr" "$port" "$proto"; then removed=$((removed + 1)); fi
+            if [ -z "$port" ] && [[ " ${D_ADDR[*]} " == *" $addr "* ]]; then
+                echo "Note: $addr is blocked because agent-net detect found it ($DETECTED_NAME), and it" \
+                    "would add it again. To let sb-agent reach it: sudo agent-net allow $addr"
+            elif [ "$removed" -eq 2 ]; then
+                # Both only in a file edited by hand
+                echo "Note: $(rule_text "$addr" "$port" "$proto") had a rule allowing it and one blocking" \
+                    "it, and both are gone, so sb-agent can reach it unless a blocked network covers it." \
+                    "To block it again: sudo agent-net block $(rule_text "$addr" "$port" "$proto")"
+            elif [ "$removed" -eq 0 ]; then
+                if [ -n "$port" ]; then
+                    echo "Note: there's no rule for $(rule_text "$addr" "$port" "$proto") (${proto^^})"
+                else
+                    echo "Note: there's no rule for $addr"
+                fi
+            fi
+            found=$((found + removed))
+        else
+            add_rule "$kind" "$addr" "$port" "$proto" "${labels[i]}" "$set_label"
+            # An address (and port) is either allowed or blocked, not both
+            if delete_rule "$opposite" "$addr" "$port" "$proto"; then
+                if [ "$action" = allow ]; then
+                    unblocked+=("$(rule_text "$addr" "$port" "$proto")")
+                else
+                    unallowed+=("$(rule_text "$addr" "$port" "$proto")")
+                fi
+            fi
+            found=$((found + 1))
+        fi
+    done
+    if [ "$found" -eq 0 ]; then
+        die "nothing was changed (see: agent-net status)"
+    fi
+}
+
+# change_report: the notes on what changed
+change_report() {
+    local i text replaced
+    for i in "${!kinds[@]}"; do
+        text="$(rule_text "${addrs[i]}" "${ports[i]}" "${protos[i]}")"
+        replaced=false
+        if [[ " ${unblocked[*]} " == *" $text "* ]]; then
+            replaced=true
+        fi
+        change_notes "$action" "${kinds[i]}" "${addrs[i]}" "${ports[i]}" "${protos[i]}" "$replaced"
+    done
+    # The block is gone, not just overridden: removing the allow later leaves no rule for it
+    for text in "${unblocked[@]}"; do
+        echo "Note: this replaced the rule blocking $text; removing this allow later won't bring that" \
+            "rule back. To block it again: sudo agent-net block $text"
+    done
+    for text in "${unallowed[@]}"; do
+        echo "Note: this replaced the rule allowing $text. To allow it again: sudo agent-net allow $text"
+    done
+    if [ "$action" != allow ] && [ ${#NETWORKS[@]} -gt 0 ]; then
+        gateway_note
+        ipv6_note
+    fi
+}
+
+# change_main allow|block|remove ARGS...: the allow, block and remove commands
+change_main() {
+    local action="$1" label="" set_label=false private=false rules=()
+    local kinds=() addrs=() ports=() protos=() labels=()
+    local unblocked=() unallowed=()
+    shift
+    local command_line=("$action" "$@")
+    change_read_options "$@"
+    require_root "${command_line[@]}"
+    change_check_rules
+
+    take_lock
+    read_config
+    read_detected
+    change_edit_rules
+    commit_changes
+
+    REPORT=()
+    report_rules
+    echo "sb-agent's firewall rules now:"
+    render_plain
+    change_report
+}
+
+# change_notes ACTION KIND ADDRESS PORT PROTO REPLACED: what else affects a rule just added.
+# REPLACED true: the allow took the place of the rule blocking the same thing (change_main says so).
+change_notes() {
+    local action="$1" kind="$2" addr="$3" port="$4" proto="$5" replaced="$6" entry other_addr
+    local other_port other_proto dropped=() opened=() single=() part=() what text
+    text="$(rule_text "$addr" "$port" "$proto")"
+    if [ "$action" = allow ]; then
+        # Broadcast and multicast are dropped while any network is blocked (see rules_for)
+        if [ ${#NETWORKS[@]} -gt 0 ]; then
+            dropped=(224.0.0.0/4 255.255.255.255 ff00::/8)
+        fi
+        # A replaced block was there until now, whatever the rules left say
+        if [ "$replaced" != true ] && ! overlaps "$addr" "${NETWORKS[@]}" "${dropped[@]}"; then
+            echo "Note: $addr isn't in a blocked network, so sb-agent could already reach it; this" \
+                "rule matters once you block its network."
+        fi
+        # Allowed networks win over blocked ones, so an allow opens every blocked network in it (on
+        # its port, for a port allow), and the part of one it overlaps (netrule opens)
+        if [ ${#NETWORKS[@]} -gt 0 ]; then
+            opened=() single=() part=()
+            while read -r what other_addr; do
+                [ -n "$other_addr" ] || continue
+                if [ "$what" = part ]; then
+                    part+=("$other_addr")
+                elif [ "$kind" = allow-network ] && [ "$other_addr" = "$addr" ]; then
+                    # The block this allow takes the place of: change_main says so
+                    continue
+                elif [ "$kind" = allow ] && [[ "$other_addr" != */* ]]; then
+                    single+=("$other_addr")
+                else
+                    opened+=("$other_addr")
+                fi
+            done <<< "$(netrule opens "$addr" "${NETWORKS[@]}" 2>/dev/null)"
+            if [ "$kind" = allow-network ] && [ ${#opened[@]} -gt 0 ]; then
+                warn "$addr covers networks sb-agent's firewall blocks, and allowed networks win over" \
+                    "blocked ones, so sb-agent can reach these now: ${opened[*]}. To undo it: sudo" \
+                    "agent-net remove $addr"
+            elif [ ${#opened[@]} -gt 0 ]; then
+                warn "$text opens port $port/$proto on every device in networks sb-agent's firewall" \
+                    "blocks, such as your router's admin page: ${opened[*]}. To undo it: sudo agent-net" \
+                    "remove $text"
+            fi
+            if [ ${#single[@]} -gt 0 ]; then
+                warn "$text opens port $port/$proto on ${single[*]}, which sb-agent's firewall blocks." \
+                    "To undo it: sudo agent-net remove $text"
+            fi
+            if [ ${#part[@]} -gt 0 ]; then
+                echo "Note: $text opens part of ${part[*]}, which sb-agent's firewall blocks: sb-agent can" \
+                    "reach every device in $addr$([ "$kind" != allow ] || printf ' on port %s/%s' "$port" "$proto")," \
+                    "your router too if it's there."
+            fi
+        fi
+        if [ "$kind" = allow ]; then
+            for entry in "${BLOCKS[@]}"; do
+                read -r other_addr other_port other_proto <<< "$entry"
+                if [ "$other_port" = "$port" ] && [ "$other_proto" = "$proto" ] && overlaps "$addr" "$other_addr"; then
+                    warn "the rule blocking $(rule_text "$other_addr" "$other_port" "$other_proto") wins" \
+                        "where it overlaps $text. To remove it: sudo agent-net remove" \
+                        "$(rule_text "$other_addr" "$other_port" "$other_proto")"
+                fi
+            done
+        fi
+    elif [ "$action" = block ] && [ "$kind" = block-network ]; then
+        for other_addr in "${ALLOW_NETS[@]}"; do
+            if covered "$addr" "$other_addr"; then
+                warn "the allowed network $other_addr covers $addr, and allowed networks win over" \
+                    "blocked ones, so sb-agent can still reach it. To change that: sudo agent-net remove" \
+                    "$other_addr, then allow only the parts you need."
+            fi
+        done
+    fi
+}
+
+# apply [--boot]
+apply_main() {
+    local file line kind addr port proto network checked failed_families families
+    if [ "${1:-}" = --boot ]; then
+        # sb-agent-net.service, at boot: if the rules can't be loaded, block every private network,
+        # and the networks and ports blocked in the rules files that can be read, rather than leave
+        # sb-agent unrestricted. A blocked port can be what keeps sb-agent off a service in the VM,
+        # such as a database on 127.0.0.1; the allowed exceptions are left out.
+        require_root apply --boot
+        # In a subshell, as read_config exits on a line it doesn't understand. A missing $CONF is an
+        # error too: the VM is installed with one, so nothing at all blocked would be a mistake.
+        if [ ! -f "$CONF" ]; then
+            echo "Error: $CONF is missing" >&2
+        elif (read_config && read_detected && collect_rules && update_proxy_filter && apply_rules); then
+            exit 0
+        fi
+        echo "Error: couldn't load the rules in $CONF; blocking $FALLBACK_BLOCKED, for $AGENT_USER" \
+            "instead" >&2
+        NETWORKS=("${FAILSAFE_NETWORKS[@]}")
+        ALLOW_NETS=(); ALLOWS=(); BLOCKS=()
+        # With python3 working, an address netrule.py refuses is a bad one, which iptables would refuse
+        # too, and with it every other block: it's left out. Without python3, each is kept as written.
+        if netrule canonical 127.0.0.1 >/dev/null 2>&1; then checked=true; else checked=false; fi
+        for file in "$CONF" "$DETECTED"; do
+            [ -f "$file" ] || continue
+            while IFS= read -r line || [ -n "$line" ]; do
+                # netrule.py accepts Windows line ends (CRLF), so this reads them too
+                line="${line%$'\r'}"
+                read -r kind addr port proto _ <<< "${line%%#*}"
+                [[ "$addr" =~ $ADDRESS_RE ]] || continue
+                if ! network="$(netrule canonical "$addr" 2>/dev/null)"; then
+                    [ "$checked" = false ] || continue
+                    network="$addr"
+                fi
+                # netrule.py accepts TCP and UDP in capitals too
+                proto="${proto,,}"
+                if [ "$kind" = block-network ]; then
+                    if [[ " ${NETWORKS[*]} " != *" $network "* ]]; then
+                        NETWORKS+=("$network")
+                    fi
+                elif [ "$kind" = block ] && [[ "$port" =~ ^[0-9]{1,5}$ ]] && [[ "$proto" =~ ^(tcp|udp)$ ]] \
+                        && [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ]; then
+                    BLOCKS+=("$network $((10#$port)) $proto")
+                fi
+            done < "$file"
+        done
+        # The proxy keeps these even if iptables refuses them below
+        update_proxy_filter
+        if ! apply_rules; then
+            # Only for the family that refused them: the other keeps its blocks, such as this
+            # network's public IPv4 address
+            failed_families="$APPLY_FAILED"
+            echo "Error: trying again with only the private networks, for IPv${failed_families// / and IPv}" >&2
+            NETWORKS=("${FAILSAFE_NETWORKS[@]}")
+            BLOCKS=()
+            read -r -a families <<<"$failed_families"
+            apply_rules "${families[@]}" || true
+            # So status says what's left
+            mkdir -p "$(dirname "$PRIVATE_ONLY")" && printf '%s\n' "$failed_families" >"$PRIVATE_ONLY" || true
+        fi
+        exit 1
+    fi
+    [ $# -eq 0 ] || die "apply takes no arguments (--boot is for $SERVICE)"
+    require_root apply
+    take_lock
+    if [ ! -f "$CONF" ]; then
+        die "$CONF is missing, so at boot only $FALLBACK_BLOCKED, are blocked for $AGENT_USER." \
+            "To write it again with every private network: sudo agent-net block --private"
+    fi
+    # By hand: refuse files it can't read, rather than swap the rules loaded now for the fallback
+    # ones (those are for boot, when nothing is loaded yet)
+    if ! (read_config && read_detected); then
+        die "nothing was changed, and the rules loaded now stay in force. Fix $CONF and run this again."
+    fi
+    read_config
+    read_detected
+    ensure_installed
+    load_rules
+    echo "Loaded $CONF and $DETECTED"
+}
+
+# Prints this network's public IPv4 address, as one of PUBLIC_IP_URLS sees it; fails if none answers
+# with a public address
+detect_public_ipv4() {
+    local url address
+    for url in "${PUBLIC_IP_URLS[@]}"; do
+        address="$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | head -c 64 | tr -d '[:space:]')" || true
+        if [[ "$address" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && netrule is-global "$address" 2>/dev/null; then
+            echo "$address"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Prints the /48 of this network's public IPv6 address, as one of PUBLIC_IP6_URLS sees it; fails if
+# none answers with a public IPv6 address. Behind NAT66 (a Mac's shared network gives the VM a
+# private IPv6 address) that's the host's network, which the VM's own addresses don't show. It
+# follows the host to a new network, and the provider's new prefix.
+detect_public_ipv6_network() {
+    local url address
+    for url in "${PUBLIC_IP6_URLS[@]}"; do
+        address="$(curl -6 -fsS --max-time 5 "$url" 2>/dev/null | head -c 64 | tr -d '[:space:]')" || true
+        if [[ "$address" =~ ^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$ ]] && netrule is-global "$address" 2>/dev/null &&
+            netrule v6-48 "$address" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Prints "NETWORK<TAB>label" for each public network this VM is on itself (e.g. bridged on a LAN
+# with public addresses, or IPv6): its IPv4 network, and the /48 of its IPv6 addresses (which covers
+# all the router's networks)
+detect_own_networks() {
+    local today="$1" device family cidr network
+    # Lines like: 2: enp1s0    inet 192.168.1.50/24 brd 192.168.1.255 scope global dynamic enp1s0
+    while read -r _ device family cidr _; do
+        device="${device%%@*}"
+        case "$device" in
+            ""|lo|docker*|br-*|virbr*|lxdbr*|podman*|cni*|veth*|tun*|tap*|wg*) continue ;;
+        esac
+        netrule is-global "$cidr" 2>/dev/null || continue
+        if [ "$family" = inet ]; then
+            network="$(netrule network-of "$cidr")" || continue
+            printf '%s\t%s\n' "$network" "this VM's network (detected $today)"
+        elif [ "$family" = inet6 ]; then
+            network="$(netrule v6-48 "$cidr")" || continue
+            printf '%s\t%s\n' "$network" "this VM's IPv6 network (detected $today)"
+        fi
+    done <<< "$(ip -o addr show scope global 2>/dev/null || true)"
+}
+
+# add_detected NETWORK LABEL: adds NETWORK to detect_main's NEW_ADDR and NEW_LABEL unless it's there
+# already; keeps the label it had in $DETECTED, if any. A network a rule of yours covers goes in too:
+# if you remove that rule later, it stays blocked.
+add_detected() {
+    local j label="$2"
+    for j in "${!NEW_ADDR[@]}"; do
+        if [ "${NEW_ADDR[j]}" = "$1" ]; then return 0; fi
+    done
+    for j in "${!D_ADDR[@]}"; do
+        if [ "${D_ADDR[j]}" = "$1" ] && [ -n "${D_LABEL[j]}" ]; then label="${D_LABEL[j]}"; fi
+    done
+    NEW_ADDR+=("$1"); NEW_LABEL+=("$label")
+}
+
+# read_detected_leniently: like read_detected, but for a file with a line it can't read: keeps every
+# block-network line netrule.py accepts, so one damaged line doesn't drop the networks found before
+# (such as the router's real address, found while a VPN was off). Needs netrule.py to run.
+read_detected_leniently() {
+    local line kind addr label network
+    D_ADDR=(); D_LABEL=()
+    [ -f "$DETECTED" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        read -r kind addr label <<< "${line%%#*}"
+        [ "$kind" = block-network ] && [[ "$addr" =~ $ADDRESS_RE ]] || continue
+        # detect checks first that netrule.py runs, so a refusal means a bad address: it goes, or the
+        # rules could never load again
+        network="$(netrule canonical "$addr" 2>/dev/null)" || continue
+        D_ADDR+=("$network"); D_LABEL+=("$label")
+    done < "$DETECTED"
+}
+
+# keep_newest_detected: trims detect_main's NEW_ADDR and NEW_LABEL (newest first) to the newest
+# MAX_DETECTED IPv4 networks and the newest MAX_DETECTED IPv6 ones
+keep_newest_detected() {
+    local i v4=0 v6=0 addr=() label=()
+    for i in "${!NEW_ADDR[@]}"; do
+        case "${NEW_ADDR[i]}" in
+            *:*) [ "$v6" -lt "$MAX_DETECTED" ] || continue; v6=$((v6 + 1)) ;;
+            *) [ "$v4" -lt "$MAX_DETECTED" ] || continue; v4=$((v4 + 1)) ;;
+        esac
+        addr+=("${NEW_ADDR[i]}"); label+=("${NEW_LABEL[i]}")
+    done
+    NEW_ADDR=(${addr[@]+"${addr[@]}"}); NEW_LABEL=(${label[@]+"${label[@]}"})
+}
+
+# write_last_lookup found|failed|none DATE [FILE]: records how the lookup of this network's public
+# IPv4 address went (or with FILE $LAST_LOOKUP6, its IPv6 one), for status, the popup and
+# verify-vm. Not worth failing detect over.
+write_last_lookup() {
+    local tmp="" file="${3:-$LAST_LOOKUP}"
+    if mkdir -p "$STATE_DIR" && tmp="$(mktemp "$file.XXXXXX")" && echo "$1 $2" > "$tmp" \
+        && chmod 644 "$tmp" && mv "$tmp" "$file"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    warn "couldn't write $file (above)"
+}
+
+detect_main() {
+    local conf_ok=true damaged=false today public network label i
+    [ $# -eq 0 ] || die "detect takes no arguments"
+    require_root detect
+    take_lock
+    # Everything below reads and checks addresses with netrule.py. Without it (python3 broken
+    # partway through an upgrade, say), detect would find nothing and write that over what it found
+    # before.
+    netrule canonical 127.0.0.1 >/dev/null 2>&1 ||
+        die "netrule.py doesn't run (is python3 working?), so detect changed nothing. The rules in force stay."
+    if (read_config) 2>/dev/null; then read_config; else conf_ok=false; fi
+    if ! (read_detected) 2>/dev/null; then
+        read_detected_leniently
+        damaged=true
+        warn "$DETECTED has lines it can't read; writing it again with the ${#D_ADDR[@]} network(s) it can"
+    else
+        read_detected
+    fi
+    # Your block-network rules, only so the messages below can say a found network is blocked there
+    # too: detect records it either way (add_detected)
+    CONF_BLOCKED=()
+    for i in "${!C_KIND[@]}"; do
+        if [ "${C_KIND[i]}" = block-network ]; then
+            CONF_BLOCKED+=("${C_ADDR[i]}")
+        fi
+    done
+    today="$(date +%F)"
+    NEW_ADDR=(); NEW_LABEL=()
+
+    # What's found now first, then what was found before
+    if public="$(detect_public_ipv4)"; then
+        write_last_lookup found "$today"
+        if covered "$public" "${CONF_BLOCKED[@]}"; then
+            echo "This network's public IPv4 address: $public (blocked in $CONF_NAME too)"
+        else
+            echo "This network's public IPv4 address: $public"
+        fi
+        add_detected "$public" "public IPv4 of this network (detected $today)"
+    else
+        write_last_lookup failed "$today"
+        echo "Couldn't detect this network's public IPv4 address (is the internet reachable?); keeping" \
+            "the ones found before. To block it by hand: sudo agent-net block A.B.C.D"
+    fi
+    # No IPv6, as on a Linux host's NAT, is the usual case: nothing to say. With an IPv6 route and no
+    # answer, this network's IPv6 /48 may not be blocked (on a Mac's NAT, nothing else finds it).
+    if ! network="$(detect_public_ipv6_network)"; then
+        if [ -n "$(ip -6 route show default 2>/dev/null)" ]; then
+            write_last_lookup failed "$today" "$LAST_LOOKUP6"
+            echo "Couldn't detect this network's public IPv6 address, though this VM has IPv6; keeping" \
+                "the networks found before. To block it by hand: sudo agent-net block 2001:db8:1::/48" \
+                "(your network's /48)"
+        else
+            write_last_lookup none "$today" "$LAST_LOOKUP6"
+        fi
+    else
+        write_last_lookup found "$today" "$LAST_LOOKUP6"
+        if covered "$network" "${CONF_BLOCKED[@]}"; then
+            echo "This network's public IPv6 network: $network (blocked in $CONF_NAME too)"
+        else
+            echo "This network's public IPv6 network: $network"
+        fi
+        add_detected "$network" "public IPv6 network of this network (detected $today)"
+    fi
+    while IFS=$'\t' read -r network label; do
+        if [ -z "$network" ]; then
+            continue
+        elif covered "$network" "${CONF_BLOCKED[@]}"; then
+            echo "This VM's own public network: $network (blocked in $CONF_NAME too)"
+        else
+            echo "This VM's own public network: $network"
+        fi
+        add_detected "$network" "$label"
+    done <<< "$(detect_own_networks "$today")"
+    for i in "${!D_ADDR[@]}"; do
+        add_detected "${D_ADDR[i]}" "${D_LABEL[i]}"
+    done
+    keep_newest_detected
+
+    # A damaged file is written again even when the networks are the same, or its bad line stays
+    if [ "$damaged" = false ] && [ "${NEW_ADDR[*]}" = "${D_ADDR[*]}" ] && [ -f "$DETECTED" ]; then
+        echo "No change: $DETECTED is up to date"
+        return 0
+    fi
+    D_ADDR=("${NEW_ADDR[@]}")
+    D_LABEL=("${NEW_LABEL[@]}")
+    write_detected
+    echo "Updated $DETECTED; detected networks blocked for sb-agent (besides the rules in $CONF_NAME):"
+    for i in "${!D_ADDR[@]}"; do
+        echo "  ${D_ADDR[i]}${D_LABEL[i]:+  ${D_LABEL[i]}}"
+    done
+    if [ ${#D_ADDR[@]} -eq 0 ]; then
+        echo "  none beyond the rules in $CONF_NAME (see: agent-net status)"
+    fi
+    if [ "$conf_ok" = false ]; then
+        die "but $CONF has errors, so the rules weren't loaded again. See them with: agent-net status." \
+            "Fix the file, then run: sudo agent-net apply"
+    fi
+    load_rules
+}
+
+# popup [--print]: the notice at sb-admin's login. --print writes it to the terminal instead (the
+# fallback when zenity is missing).
+popup_main() {
+    local hidden answer self
+    if [ "${1:-}" = --print ]; then
+        report_all popup
+        render_plain
+        echo ""
+        echo "To stop showing this at login: mkdir -p ~/.config/sb-agent-net && touch ~/.config/sb-agent-net/popup-off"
+        return 0
+    fi
+    [ $# -eq 0 ] || die "popup takes no arguments, or --print"
+    if [ "$(id -un)" != "$ADMIN_USER" ] || [ -z "${HOME:-}" ]; then
+        return 0
+    fi
+    hidden="$HOME/.config/sb-agent-net/popup-off"
+    if [ -e "$hidden" ]; then
+        return 0
+    fi
+    report_all popup
+    if command -v zenity >/dev/null; then
+        answer="$(zenity --info --title "$POPUP_TITLE" --width 780 --ok-label OK \
+            --extra-button "$POPUP_HIDE_LABEL" --text "$(render_markup)" 2>/dev/null)" || true
+        if [ "$answer" = "$POPUP_HIDE_LABEL" ]; then
+            mkdir -p "$(dirname "$hidden")"
+            touch "$hidden"
+        fi
+    elif command -v xfce4-terminal >/dev/null; then
+        self="$(readlink -f "${BASH_SOURCE[0]}")"
+        xfce4-terminal --hold --title "$POPUP_TITLE" -x "$self" popup --print
+    fi
+}
+
+install_main() {
+    local deputies_off=true
+    [ $# -eq 0 ] || die "install takes no arguments"
+    require_root install
+    ensure_installed
+    turn_off_deputies || deputies_off=false
+    enable_detect_timer
+    command -v iptables-restore >/dev/null || warn "iptables isn't installed, so the rules can't be loaded: apt install iptables"
+    # A file it can't read would mean the fallback rules at every boot
+    if (read_config && read_detected); then
+        # So the proxy's filter is in place at the first boot, which then needn't reload systemd
+        read_config
+        read_detected
+        collect_rules
+        update_proxy_filter
+    else
+        warn "until the rules above are fixed, only $FALLBACK_BLOCKED, will be blocked for" \
+            "$AGENT_USER at boot"
+    fi
+    echo "sb-agent's firewall is set up: $SERVICE loads $CONF_NAME at every boot, and $DETECT_TIMER" \
+        "detects this network's public addresses at boot and hourly. Nothing was loaded now."
+    # Last, so the rest is in place. This stops the VM's build: better no VM than one with this gap.
+    [ "$deputies_off" = true ] || die "$DEPUTY_NAMES are still on (see the warning above)"
+    echo "Turned off $DEPUTY_NAMES, as they'd reach the network for $AGENT_USER past its" \
+        "rules. To turn them on again: sudo systemctl unmask ${DEPUTY_UNITS[*]}, and" \
+        "sudo dpkg-divert --rename --remove ${PACKAGEKIT_APT_HOOK#"$ROOT"}"
+}
+
+main() {
+    local subcommand="${1:-}"
+    [ $# -eq 0 ] || shift
+    case "$subcommand" in
+        status) status_main "$@" ;;
+        allow|block|remove) change_main "$subcommand" "$@" ;;
+        apply) apply_main "$@" ;;
+        loaded) loaded_main "$@" ;;
+        deputies) deputies_main "$@" ;;
+        detect) detect_main "$@" ;;
+        popup) popup_main "$@" ;;
+        install) install_main "$@" ;;
+        -h|--help|help) usage ;;
+        "") usage >&2; exit 2 ;;
+        *) echo "Error: unknown command '$subcommand'" >&2; echo "" >&2; usage >&2; exit 2 ;;
+    esac
+}
+
+# Run as a command; tests source it for the functions
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

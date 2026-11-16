@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Sandbox setup
+Comment=Finishes setting up this account after the VM install, in a terminal, while there is work left
+Exec=/usr/local/bin/sb-firstrun
+OnlyShowIn=XFCE;
+NoDisplay=true
+StartupNotify=false
+Terminal=false

@@ -1,0 +1,367 @@
+#!/bin/bash
+# llm-proxy: the VM's LLM proxy. It holds your real API keys, and for Claude Code a Claude plan's
+# long-lived token, so that sb-agent's AI tools can use them and sb-agent can't read them. nginx does the work, as the sb-llm-proxy account, on
+# 127.0.0.1:4141 (docs/llm-proxy.md).
+#
+# Usage:
+#   llm-proxy status                the service and its addresses (with sudo: which keys are set)
+#   sudo llm-proxy set-key PROVIDER save a key: it asks for it, so it's not in your shell's history
+#   sudo llm-proxy remove-key PROVIDER
+#   llm-proxy test [PROVIDER]       ask each provider, through the proxy, if it accepts the key
+#   sudo llm-proxy install          set the proxy up (the VM's install does this)
+#   sudo llm-proxy after-update     restart it if an update replaced nginx or a library it runs
+#                                   (apt runs this after every package change)
+
+# Plain ranges in [[ =~ ]]: see vm/agent-net
+if [ -n "${LC_ALL:-}" ]; then export LANG="$LC_ALL"; unset LC_ALL; fi
+LC_COLLATE=C
+
+set -euo pipefail
+
+ACCOUNT="sb-llm-proxy"
+SERVICE="sb-llm-proxy.service"
+KEY_DIR="/etc/sb-llm-proxy/keys"
+ADDRESS="http://127.0.0.1:4141"
+# PROVIDER in the usage. llm-proxy.conf has a location for each.
+PROVIDERS=(anthropic openai xai)
+
+# provider_names: PROVIDERS as "a, b or c", for messages
+provider_names() {
+    local list
+    printf -v list '%s, ' "${PROVIDERS[@]}"
+    list="${list%, }"
+    case "$list" in *", "*) list="${list%, *} or ${list##*, }" ;; esac
+    echo "$list"
+}
+
+# usage: the comment at the top of this file, then the providers
+usage() {
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+    echo
+    echo "PROVIDER: $(provider_names)"
+}
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+is_root() {
+    [ "$(id -u)" -eq 0 ]
+}
+
+require_root() {
+    is_root || die "this needs root: sudo llm-proxy $*"
+}
+
+# known_provider NAME: stops unless NAME is one of PROVIDERS
+known_provider() {
+    local provider
+    for provider in "${PROVIDERS[@]}"; do
+        [ "$1" != "$provider" ] || return 0
+    done
+    die "unknown provider '$1': use $(provider_names)"
+}
+
+systemd_running() {
+    [ -d /run/systemd/system ]
+}
+
+# valid_key KEY: nginx reads a key as part of its config, so a quote, a space or a $ in one could
+# change that config. No provider's keys have them.
+valid_key() {
+    [[ "$1" =~ ^[A-Za-z0-9._~+/=:-]+$ ]]
+}
+
+# key_line KEY: what a key's file holds. No key is an empty value, which the proxy answers with 503.
+key_line() {
+    # shellcheck disable=SC2016  # $llm_key is nginx's variable, not the shell's
+    printf 'set $llm_key "%s";\n' "$1"
+}
+
+# write_key PROVIDER KEY: replaces PROVIDER's file in one step. Only root and the proxy can read it.
+write_key() {
+    local tmp
+    tmp="$(mktemp "$KEY_DIR/.$1.XXXXXX")"
+    key_line "$2" >"$tmp"
+    chown "root:$ACCOUNT" "$tmp"
+    chmod 0640 "$tmp"
+    mv -f "$tmp" "$KEY_DIR/$1.conf"
+}
+
+# reload_proxy: has the proxy read its keys again. systemctl reload only signals nginx, and nginx's
+# old workers, which still hold the old keys, can answer for a moment after. So this waits for them
+# to go, and a check run right after (llm-proxy test) gets the new keys. A worker with a stream
+# still open goes after llm-proxy.conf's worker_shutdown_timeout, so this waits up to 12 seconds. An
+# old worker still there after that means nginx didn't load the new config, and kept the old keys.
+reload_proxy() {
+    local main old="" pid tries=120
+    if systemd_running; then
+        main="$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null)" || main=""
+        if [ -n "$main" ] && [ "$main" != 0 ]; then
+            old="$(pgrep -P "$main" 2>/dev/null)" || old=""
+        fi
+        # try-: a proxy sb-admin stopped stays stopped, and reads the files when it starts
+        systemctl try-reload-or-restart "$SERVICE" || die "the proxy didn't reload: sudo systemctl status $SERVICE"
+        for pid in $old; do
+            while [ "$tries" -gt 0 ] && kill -0 "$pid" 2>/dev/null; do
+                sleep 0.1
+                tries=$((tries - 1))
+            done
+        done
+        for pid in $old; do
+            if kill -0 "$pid" 2>/dev/null; then
+                die "the proxy didn't load the new keys: it still runs with the old ones. See why: sudo journalctl -u $SERVICE"
+            fi
+        done
+    fi
+}
+
+# has_key PROVIDER: needs root
+has_key() {
+    [ -f "$KEY_DIR/$1.conf" ] && [ "$(cat "$KEY_DIR/$1.conf")" != "$(key_line "")" ]
+}
+
+# no_key_argument PROVIDER ARGS...: stops if a key (or anything) follows PROVIDER on the command line,
+# where other accounts saw it with ps, and the shell's history keeps it
+no_key_argument() {
+    [ "$#" -le 1 ] || die "don't put the key on the command line: other accounts could see it while this ran, and your shell's history keeps it. Revoke that key at $1, then run: sudo llm-proxy set-key $1 (it asks for the key)"
+}
+
+# change_key PROVIDER KEY: saves KEY (empty: none) and has the proxy read it. If the running proxy
+# doesn't load it, the old key file goes back, so the file and the running proxy agree. With no key
+# file before, the file gets one with no key, and the running proxy may still hold the key it last
+# loaded: the message says so. If the proxy is down, the change stays: it reads it when it starts,
+# and a removed key can't come back.
+change_key() {
+    local file="$KEY_DIR/$1.conf"
+    CHANGE_BACKUP=""
+    # A backup or temporary key file left by a run that was cut off holds a key: it goes. So does
+    # this run's backup, however it ends.
+    lock_keys
+    remove_stale_key_files
+    trap 'rm -f "$CHANGE_BACKUP"' EXIT
+    trap 'exit 130' INT HUP TERM
+    if [ -f "$file" ]; then
+        CHANGE_BACKUP="$(mktemp "$KEY_DIR/.$1.old.XXXXXX")"
+        cp -p "$file" "$CHANGE_BACKUP"
+    fi
+    write_key "$1" "$2"
+    if ! (reload_proxy); then
+        if ! systemctl is-active --quiet "$SERVICE"; then
+            # Down: nothing runs with the old key, so the change stays for when it starts. A removed
+            # key then can't come back.
+            local revoke=""
+            [ -n "$2" ] || revoke=" Revoke the old $1 key at $1 too."
+            die "the proxy isn't running, so it has no key at all now (see why: sudo systemctl status $SERVICE). $file holds the change, which the proxy reads when it starts.$revoke"
+        fi
+        if [ -n "$CHANGE_BACKUP" ]; then
+            mv -f "$CHANGE_BACKUP" "$file"
+            die "nothing changed: the proxy keeps the key it had for $1, and $file has that key again"
+        fi
+        write_key "$1" ""
+        die "the proxy didn't load the change, so it keeps whatever $1 key it had. $file was missing; it now holds no key. If the proxy had one, revoke it at $1, or run this again once the reload works."
+    fi
+    rm -f "$CHANGE_BACKUP"
+    if systemd_running && ! systemctl is-active --quiet "$SERVICE"; then
+        echo "The proxy isn't running: it reads this when it starts (sudo systemctl start $SERVICE)."
+    fi
+}
+
+# lock_keys: one set-key, remove-key or install at a time, until this run ends, so one can't remove
+# the backup another still needs. It locks KEY_DIR itself, which only root and the proxy can open.
+lock_keys() {
+    exec 9<"$KEY_DIR"
+    flock -w 30 9 || die "another set-key, remove-key or install has been running for 30 seconds; try again later"
+}
+
+# remove_stale_key_files: the hidden backups and temporary files in KEY_DIR that a cut-off set-key or
+# remove-key left (each may hold a key)
+remove_stale_key_files() {
+    find "$KEY_DIR" -maxdepth 1 -type f -name '.*' -delete 2>/dev/null || true
+}
+
+set_key() {
+    local provider="${1:-}" key=""
+    # First, so the warning shows even without sudo or with a wrong provider
+    no_key_argument "$@"
+    require_root set-key PROVIDER
+    known_provider "$provider"
+    # Read here, not from the command line, where other accounts could see it with ps
+    if [ -t 0 ]; then
+        if [ "$provider" = anthropic ]; then
+            echo "Paste your anthropic API key, or a Claude plan's token from claude setup-token, and press Enter. It won't show." >&2
+        else
+            echo "Paste your $provider API key and press Enter. It won't show." >&2
+        fi
+        IFS= read -r -s key || true
+        echo >&2
+    else
+        IFS= read -r key || true
+    fi
+    valid_key "$key" || die "that doesn't look like a key: it should be one word of letters, digits and . _ ~ + / = : -"
+    change_key "$provider" "$key"
+    echo "Saved the $provider key. To check it: llm-proxy test $provider"
+}
+
+remove_key() {
+    local provider="${1:-}" had
+    no_key_argument "$@"
+    require_root remove-key PROVIDER
+    known_provider "$provider"
+    # The lock, the cleanup of leftover key files and the reload run either way, so a running proxy
+    # drops a key the file lost (a cut-off run, or a file deleted by hand). The file only picks the
+    # message.
+    if has_key "$provider"; then had=true; else had=false; fi
+    change_key "$provider" ""
+    if [ "$had" = true ]; then
+        echo "Removed the $provider key from the proxy. Revoke it at $provider too."
+    else
+        echo "There was no $provider key in its file. The proxy now has none. If you set one before, revoke it at $provider too."
+    fi
+}
+
+status() {
+    local state provider
+    state="$(systemctl is-active "$SERVICE" 2>/dev/null)" || true
+    echo "LLM proxy: ${state:-unknown}, on $ADDRESS"
+    for provider in "${PROVIDERS[@]}"; do
+        if is_root; then
+            if has_key "$provider"; then
+                echo "  $provider: $ADDRESS/$provider (key set)"
+            else
+                echo "  $provider: $ADDRESS/$provider (no key: sudo llm-proxy set-key $provider)"
+            fi
+        else
+            echo "  $provider: $ADDRESS/$provider"
+        fi
+    done
+    is_root || echo "Only root can see which keys are set: sudo llm-proxy status"
+}
+
+# test_provider PROVIDER: says what the provider answered. Fails if the key or the proxy doesn't work.
+test_provider() {
+    local code body
+    body="$(mktemp)"
+    code="$(curl -sS -o "$body" -w '%{http_code}' --max-time 20 \
+        -H 'anthropic-version: 2023-06-01' "$ADDRESS/$1/v1/models")" || code=""
+    # The proxy's own 503 says it has no key; a provider answers 503 when it's overloaded
+    if [ "$code" = 503 ] && ! grep -q 'The LLM proxy has no' "$body"; then code="provider-503"; fi
+    # xAI answers a wrong or revoked key with 400, and says why in the body
+    if [ "$code" = 400 ] && grep -qi 'api key' "$body"; then code="key-400"; fi
+    rm -f "$body"
+    case "$code" in
+        200) echo "$1: the provider accepts the key" ;;
+        503) echo "$1: no key set (sudo llm-proxy set-key $1)"; return 3 ;;
+        "provider-503") echo "$1: the provider is unavailable for now (503); try again later"; return 1 ;;
+        # This asks for the model list, which an OpenAI key with restricted permissions may not be
+        # allowed. Anthropic and xAI keys have no such permission.
+        401|403)
+            if [ "$1" = openai ]; then
+                echo "$1: the provider refused the key ($code): it's wrong or revoked, or it may not list models, which this test asks for"
+            else
+                echo "$1: the provider refused the key ($code): it's wrong or revoked"
+            fi
+            return 1 ;;
+        "key-400") echo "$1: the provider refused the key (400): it's wrong or revoked"; return 1 ;;
+        502|504) echo "$1: the proxy couldn't reach the provider ($code)"; return 1 ;;
+        "") echo "$1: the proxy didn't answer (sudo systemctl status $SERVICE)"; return 1 ;;
+        *) echo "$1: unexpected answer from the provider ($code)"; return 1 ;;
+    esac
+}
+
+test_keys() {
+    local provider failed=0 result
+    if [ -n "${1:-}" ]; then
+        known_provider "$1"
+        test_provider "$1"
+        return
+    fi
+    for provider in "${PROVIDERS[@]}"; do
+        result=0
+        test_provider "$provider" || result=$?
+        # With no provider named, a key you haven't set isn't a failure
+        if [ "$result" -ne 0 ] && [ "$result" -ne 3 ]; then
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+# The apt hook install writes: Ubuntu's nginx package restarts only nginx.service, which is masked
+# here, so without it the proxy would keep running the old nginx and OpenSSL after a security update
+APT_HOOK=/etc/apt/apt.conf.d/80sb-llm-proxy
+
+# after_update: restarts the proxy if a package update replaced nginx or a library it runs (OpenSSL,
+# PCRE, zlib, glibc). dpkg puts a new file in place by renaming it over the old one, so the running
+# proxy keeps the old one open, and /proc shows it as deleted. (The files' dates don't tell: dpkg
+# gives them the package's build date.) apt runs this after every package change (APT_HOOK); it
+# does nothing most times.
+after_update() {
+    local main changed
+    require_root after-update
+    systemctl is-active --quiet "$SERVICE" 2>/dev/null || return 0
+    main="$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null)" || return 0
+    [ -n "$main" ] && [ "$main" != 0 ] && [ -r "/proc/$main/maps" ] || return 0
+    changed="$(awk '$6 ~ /^\/(usr|lib)\// && $NF == "(deleted)" { n = split($6, part, "/"); print part[n] }' \
+        "/proc/$main/maps" | sort -u | paste -sd' ' -)"
+    [ -n "$changed" ] || return 0
+    echo "llm-proxy: an update replaced $changed, so restarting the LLM proxy"
+    systemctl try-restart "$SERVICE" || echo "llm-proxy: the proxy didn't restart: sudo systemctl status $SERVICE" >&2
+}
+
+install_proxy() {
+    local provider keys
+    require_root install
+    if ! id -u "$ACCOUNT" >/dev/null 2>&1; then
+        useradd --system --user-group --home-dir /nonexistent --no-create-home \
+            --shell /usr/sbin/nologin "$ACCOUNT"
+    fi
+    install -d -o root -g "$ACCOUNT" -m 0750 /etc/sb-llm-proxy "$KEY_DIR"
+    lock_keys
+    remove_stale_key_files
+    for provider in "${PROVIDERS[@]}"; do
+        [ -f "$KEY_DIR/$provider.conf" ] || write_key "$provider" ""
+    done
+    # This proxy has its own service. Ubuntu's would listen on port 80 of every address.
+    systemctl mask --quiet nginx.service
+    cat >"$APT_HOOK" <<'EOF'
+// Written by llm-proxy install: restarts the LLM proxy after an update of nginx or OpenSSL, as
+// Ubuntu's nginx package restarts only nginx.service, which is masked in this VM
+DPkg::Post-Invoke { "if [ -x /usr/local/bin/llm-proxy ]; then /usr/local/bin/llm-proxy after-update || true; fi"; };
+EOF
+    chmod 0644 "$APT_HOOK"
+    systemctl enable --quiet "$SERVICE"
+    if systemd_running; then
+        systemctl stop nginx.service 2>/dev/null || true
+        systemctl daemon-reload
+        systemctl restart "$SERVICE" || die "the proxy didn't start: sudo systemctl status $SERVICE"
+    fi
+    keys=""
+    for provider in "${PROVIDERS[@]}"; do
+        if has_key "$provider"; then keys="${keys:+$keys, }$provider"; fi
+    done
+    if [ -n "$keys" ]; then
+        echo "The LLM proxy is set up, on $ADDRESS, with keys for: $keys."
+    else
+        echo "The LLM proxy is set up, on $ADDRESS. It has no keys yet: see docs/llm-proxy.md"
+    fi
+}
+
+main() {
+    local command="${1:-}"
+    [ "$#" -eq 0 ] || shift
+    case "$command" in
+        status) status ;;
+        set-key) set_key "$@" ;;
+        remove-key) remove_key "$@" ;;
+        test) test_keys "$@" ;;
+        install) install_proxy ;;
+        after-update) after_update ;;
+        -h|--help|help) usage ;;
+        "") usage >&2; exit 2 ;;
+        *) echo "Error: unknown command '$command'" >&2; echo "" >&2; usage >&2; exit 2 ;;
+    esac
+}
+
+main "$@"

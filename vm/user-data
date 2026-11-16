@@ -1,0 +1,214 @@
+#cloud-config
+# Subiquity autoinstall config for the sandbox VM. This is a template: host/common/render-seed.py fills in
+# the @-delimited placeholders (host name, time zone, install source, DNS servers), keeps the
+# SWITCH_TO_XUBUNTU blocks only when installing from the Ubuntu Desktop ISO (aarch64 guests) and the
+# DNS blocks only with setup.sh --dns, then puts it on the cidata seed disc. The rest of this
+# directory goes on the disc as sb/, with the VM's settings (sb/etc/) and the host's SSH public keys
+# (sb/authorized_keys); late-commands copy them into the new system with install-into-target.sh.
+# Reference: https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html
+
+autoinstall:
+  version: 1
+
+  # Only with setup.sh --dns (DNS= in a config file): these DNS servers answer every name, in the
+  # installer from the start and in the installed system (late-commands), instead of the one the
+  # network gives the VM. A VPN on a Mac can stop UTM's Shared Network DNS (the Mac, usually
+  # 192.168.64.1) from answering while other traffic still gets through.
+  # @DNS_BEGIN@
+  early-commands:
+    - |
+      set -e
+      mkdir -p /etc/systemd/resolved.conf.d
+      printf '[Resolve]\nDNS=%s\nDomains=~.\n' "@DNS@" > /etc/systemd/resolved.conf.d/sb-dns.conf
+      systemctl restart systemd-resolved
+  # @DNS_END@
+
+  apt:
+    disable_components: []
+    fallback: offline-install
+    geoip: true
+    mirror-selection:
+      primary:
+      - country-mirror
+      - arches: [amd64, i386]
+        uri: http://archive.ubuntu.com/ubuntu/
+      - arches: [arm64, armhf, powerpc, ppc64el, riscv64, s390x]
+        uri: http://ports.ubuntu.com/ubuntu-ports
+    preserve_sources_list: false
+    security:
+    - arches: [amd64, i386]
+      uri: http://security.ubuntu.com/ubuntu/
+    - arches: [arm64, armhf, powerpc, ppc64el, riscv64, s390x]
+      uri: http://ports.ubuntu.com/ubuntu-ports
+
+  codecs:
+    install: false
+  drivers:
+    install: false
+
+  # The admin account. sb-agent (no sudo) is created in late-commands.
+  identity:
+    hostname: "@HOSTNAME@"
+    username: sb-admin
+    realname: sb-admin
+    # Subiquity requires a crypt-format hash here. The value below is a known
+    # SHA-512 hash from Drepper's published test vectors (password "Hello world!");
+    # it gets overwritten by chpasswd in late-commands with the real password.
+    password: "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"
+
+  keyboard:
+    layout: us
+    toggle: null
+    variant: ''
+
+  # The installer only hands locale and timezone to cloud-init for the first boot, but cloud-init
+  # is off by then, so late-commands set both in the new system (keep this locale the same there).
+  locale: en_US.UTF-8
+
+  network:
+    version: 2
+    ethernets:
+      any-nic:
+        match: {name: "en*"}
+        dhcp4: true
+        dhcp6: true
+
+  oem:
+    install: auto
+
+  # Xubuntu's full desktop. From the Ubuntu Desktop ISO (aarch64) this is ubuntu-desktop-minimal,
+  # which late-commands switch to Xubuntu's full desktop (the SWITCH_TO_XUBUNTU block there).
+  source:
+    id: "@SOURCE_ID@"
+    search_drivers: false
+
+  # Password SSH logins are disabled in late-commands (sshd_config.d drop-in),
+  # so the first-boot password can't be used over the network; the host's
+  # public keys are installed for both accounts instead.
+  ssh:
+    install-server: true
+    allow-pw: false
+
+  storage:
+    layout:
+      name: direct
+
+  timezone: "@TIMEZONE@"
+  updates: security
+
+  # Each entry runs as `sh -c ENTRY` in the installer, as root, with the new system in /target;
+  # one that fails stops the install. Multi-line entries start with `set -e` so every line counts.
+  late-commands:
+    # --- accounts ---------------------------------------------------------
+    # sb-agent: ordinary user, no sudo or admin groups. Both accounts start
+    # with password "changeme" and must choose a new one at first login
+    # (system-setup.sh keeps su from sb-agent, so it can't use sb-admin's).
+    - curtin in-target -- useradd --create-home --shell /bin/bash --comment sb-agent sb-agent
+    # The kvm group gives sb-agent /dev/kvm, for the Android emulator and Claude's Cowork mode
+    # (nested virtualization on a Linux host). Only if the new system has the group. A risk the
+    # project accepts: docs/linux-host.md, "What it opens to agents".
+    - |
+      set -e
+      if grep -q '^kvm:' /target/etc/group; then
+        curtin in-target -- usermod -aG kvm sb-agent
+      fi
+    - curtin in-target -- sh -c 'echo "sb-admin:changeme" | chpasswd && echo "sb-agent:changeme" | chpasswd'
+    - curtin in-target -- chage -d 0 sb-admin
+    - curtin in-target -- chage -d 0 sb-agent
+    # Homes private to their owner, so sb-agent can't read sb-admin's files.
+    - curtin in-target -- chmod 0750 /home/sb-admin /home/sb-agent
+
+    # DNS servers set in the installer go into the installed system too: by hand before clicking
+    # Install, when a check showed the network's DNS doesn't answer (docs/dns.md), or by --dns.
+    - |
+      set -e
+      if [ -f /etc/systemd/resolved.conf.d/sb-dns.conf ]; then
+        mkdir -p /target/etc/systemd/resolved.conf.d
+        cp /etc/systemd/resolved.conf.d/sb-dns.conf /target/etc/systemd/resolved.conf.d/sb-dns.conf
+      fi
+    # @DNS_BEGIN@
+    # setup.sh --dns: the same file, written again in case early-commands didn't run
+    - |
+      set -e
+      mkdir -p /target/etc/systemd/resolved.conf.d
+      printf '[Resolve]\nDNS=%s\nDomains=~.\n' "@DNS@" > /target/etc/systemd/resolved.conf.d/sb-dns.conf
+    # @DNS_END@
+
+    # --- packages ---------------------------------------------------------
+    # --error-on=any: without it apt-get update exits 0 when it can't reach the archive (no DNS,
+    # no network), and the install fails later at a package it can't find. The installer also
+    # finishes offline then (apt fallback: offline-install), so this is the first sign of it.
+    - curtin in-target -- apt-get update --error-on=any
+    # @SWITCH_TO_XUBUNTU_BEGIN@
+    # Ubuntu Desktop → Xubuntu: install xubuntu-desktop (Xfce, LightDM and
+    # Xubuntu's apps) and remove GNOME/GDM in one apt transaction, then make
+    # LightDM the display manager. Firefox comes from the Ubuntu install and is
+    # kept. whoopsie isn't wanted (system-setup.sh says why). Neither is
+    # Thunderbird, and its apt package would fail here: it runs snap install,
+    # and snapd doesn't run during the install.
+    - curtin in-target -- sh -c 'echo "lightdm shared/default-x-display-manager select lightdm" | debconf-set-selections'
+    - curtin in-target -- env DEBIAN_FRONTEND=noninteractive apt-get install -y --purge xubuntu-desktop thunderbird- whoopsie- ubuntu-desktop-minimal- ubuntu-desktop- ubuntu-session- gdm3- gnome-shell- gnome-initial-setup- gnome-control-center- nautilus- ptyxis-
+    - curtin in-target -- sh -c 'apt-mark manual firefox >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get autoremove -y --purge'
+    - curtin in-target -- sh -c 'echo /usr/sbin/lightdm > /etc/X11/default-display-manager && ln -sf /lib/systemd/system/lightdm.service /etc/systemd/system/display-manager.service && test -e /etc/systemd/system/display-manager.service'
+    # @SWITCH_TO_XUBUNTU_END@
+    # Not in the desktop: openssh-server (the host's way in), qemu-guest-agent (lets the host look
+    # up the VM's address: virsh domifaddr, utmctl ip-address), and curl and git, which the
+    # sandbox's scripts use. system-setup.sh below installs the rest.
+    - curtin in-target -- env DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server qemu-guest-agent curl git
+
+    # --- the sandbox's files, from the seed disc's sb/ directory ----------
+    # Found by its label: cidata (CIDATA if the system reads a Mac-made disc's ISO 9660 name).
+    # install-into-target.sh lists every file and where it goes, and stops the install if one is
+    # missing.
+    - |
+      set -e
+      seed=
+      for dev in /dev/disk/by-label/cidata /dev/disk/by-label/CIDATA; do
+        if [ -b "$dev" ]; then
+          seed="$dev"
+          break
+        fi
+      done
+      for label in cidata CIDATA; do
+        if [ -z "$seed" ]; then
+          seed="$(blkid -t "LABEL=$label" -o device | head -n 1)"
+        fi
+      done
+      if [ -z "$seed" ]; then
+        echo "Can't find the seed disc (label cidata) that holds the sandbox's files (sb/)." >&2
+        exit 1
+      fi
+      mkdir -p /run/sb-seed
+      mount -o ro "$seed" /run/sb-seed
+      status=0
+      sh /run/sb-seed/sb/install-into-target.sh /target || status=$?
+      umount /run/sb-seed
+      exit "$status"
+
+    # --- system setup -----------------------------------------------------
+    # Packages, AppArmor for bubblewrap, su only for admins, sb-agent's firewall (on from the first
+    # boot) and the developer tools. Log: /var/log/sb-system-setup.log in the VM.
+    - curtin in-target -- /usr/local/lib/sandbox-vm/system-setup.sh
+    # --- time zone and locale ---------------------------------------------
+    # timezone: and locale: above only reach cloud-init's first-boot config
+    # (/etc/cloud/cloud.cfg.d/99-installer.cfg), which the next command turns off, so set them
+    # here. A zone the new system's tzdata doesn't have leaves the VM on UTC.
+    - |
+      set -e
+      if [ -e "/target/usr/share/zoneinfo/@TIMEZONE@" ]; then
+        ln -sfn "/usr/share/zoneinfo/@TIMEZONE@" /target/etc/localtime
+        if [ -e /target/etc/timezone ]; then
+          echo "@TIMEZONE@" > /target/etc/timezone
+        fi
+      else
+        echo "The new system has no time zone @TIMEZONE@, so the VM stays on UTC. Change it in the VM with: sudo timedatectl set-timezone Area/City" >&2
+      fi
+      curtin in-target -- sh -c 'locale-gen --keep-existing en_US.UTF-8 && update-locale LANG=en_US.UTF-8'
+    # cloud-init isn't needed after install (the accounts and files are set up
+    # above); disable it so it never acts on the cidata seed disc if it stays
+    # attached to the VM.
+    - mkdir -p /target/etc/cloud && touch /target/etc/cloud/cloud-init.disabled
+
+  # Reboot straight into the installed system. On a Mac the installer ISO and
+  # cidata seed stay attached; UEFI boots the disk first once it has a boot entry.
+  shutdown: reboot

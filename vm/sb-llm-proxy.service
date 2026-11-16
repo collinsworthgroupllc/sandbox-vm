@@ -1,0 +1,57 @@
+# The VM's LLM proxy (docs/llm-proxy.md). It reads requests from sb-agent, so it has its own account,
+# with no sudo and no login, and no way to gain privileges. It can write files only in its own
+# folder, /run/sb-llm-proxy, and in a /tmp, /var/tmp and /dev/shm of its own, which go when it stops.
+[Unit]
+Description=LLM proxy: adds the real API key to requests from sb-agent's AI tools
+After=network.target
+
+[Service]
+User=sb-llm-proxy
+Group=sb-llm-proxy
+RuntimeDirectory=sb-llm-proxy
+RuntimeDirectoryMode=0750
+ExecStartPre=/usr/sbin/nginx -t -q -c /usr/local/lib/sandbox-vm/llm-proxy.conf
+ExecStart=/usr/sbin/nginx -c /usr/local/lib/sandbox-vm/llm-proxy.conf -g "daemon off;"
+# The signal can't fail, so a config nginx can't load would be ignored: check it first
+ExecReload=/usr/sbin/nginx -t -q -c /usr/local/lib/sandbox-vm/llm-proxy.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+UMask=0077
+# A core dump would hold the keys. This stops one the kernel writes to a file, but not one it pipes
+# to a program (man core). So system-setup.sh removes apport, and verify-vm checks core_pattern.
+LimitCORE=0
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+# No devices but /dev/null and the like. PrivateDevices still shares /dev/shm, which sb-agent can
+# read, so the proxy gets an empty one of its own.
+PrivateDevices=true
+TemporaryFileSystem=/dev/shm:mode=1777
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# The proxy needs only loopback, where it listens and asks systemd-resolved (127.0.0.53) for names,
+# and the providers on the internet. So it can't reach the private networks: your LAN, router, host
+# and VPNs. The list is netrule.py's PRIVATE (tests/test_netrule.py keeps them the same), then
+# multicast and broadcast. agent-net adds the other networks sb-agent's firewall blocks, such as
+# this network's public IPv4 address, in sb-llm-proxy.service.d/sb-agent-net.conf. It leaves out the
+# blocked ports, and a block of every address. To open one address:
+# docs/llm-proxy.md#let-it-reach-a-blocked-address
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 192.0.0.0/24
+IPAddressDeny=198.18.0.0/15 fc00::/7 fe80::/10 fec0::/10 64:ff9b:1::/48 64:ff9b::a00:0/104
+IPAddressDeny=64:ff9b::ac10:0/108 64:ff9b::c0a8:0/112 64:ff9b::a9fe:0/112 64:ff9b::6440:0/106
+IPAddressDeny=64:ff9b::c000:0/120 64:ff9b::c612:0/111
+IPAddressDeny=multicast 255.255.255.255
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
