@@ -1110,7 +1110,9 @@ unchanged_files() {
         {"path": "@TARGET@/tree/same.js", "check_id": "rule.same", "start": {"line": 1}, "extra": {"message": "An old one."}}],
       "errors": [
         {"type": "Internal matching error", "rule_id": "r.crash", "path": "@TARGET@/tree/new.js"},
-        {"type": "Internal matching error", "rule_id": "r.crash", "path": "@TARGET@/tree/same.js"}]}'
+        {"type": "Internal matching error", "rule_id": "r.crash", "path": "@TARGET@/tree/same.js"},
+        {"type": "Internal matching error", "rule_id": "r.pro", "path": "@TARGET@/tree/new.js", "message":
+         "Internal matching error when running r.pro on @TARGET@/tree/new.js:\n An error occurred while invoking the Semgrep engine. Please help us fix this by creating an issue at https://github.com/semgrep/semgrep\n\nmetavariable-name:module(s) operator is only supported in the Pro engine"}]}'
     rcs 0 0 1 1
     STUB_OUTPUT='files/tree/new.sh:1:1: warning: a new problem [SC1]\nfiles/tree/same.sh:1:1: note: an old problem [SC2]' \
         sandbox_git fetch
@@ -1119,7 +1121,9 @@ unchanged_files() {
         "semgrep also found 1 thing(s) in files that haven't changed since sandbox/$BRANCH left $BRANCH." \
         "Some of semgrep's rules failed on these files" "r.crash (Internal matching error):" \
         "semgrep couldn't fully check 1 file(s) that haven't changed" \
+        "These semgrep rules need its Pro engine, which fetch doesn't use, so they can't find anything:" "        r.pro" \
         "shellcheck found something" "a new problem" "shellcheck also found 1 thing(s) in files that haven't changed"
+    hidden "a rule that needs semgrep's Pro engine was listed as a rule that failed on a file" "r.pro (Internal"
     for text in rule.same "an old problem" same.js; do
         hidden "something in an unchanged file was shown: $text" "$text"
     done

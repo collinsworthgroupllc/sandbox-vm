@@ -13,6 +13,9 @@ semgrep: REPORT is semgrep's JSON report (from --json-output). Writes, in OUT_DI
 - semgrep-rules-failed.txt: the files a rule failed on (it crashed, timed out or matched too
   often), under a heading that names the rules. semgrep read the file, and its other rules checked
   it. A file in semgrep-unread.txt isn't listed here too.
+- semgrep-pro-only.txt: the rules that need semgrep's Pro engine, one for each line. semgrep's free
+  engine can't run them, so it reports a failure for every file they could match. That isn't about
+  the files, so these failures aren't in semgrep-rules-failed.txt or counted.
 Prints how many entries each has: "FINDINGS UNREAD RULES_FAILED". With TOP, as fetch runs it, the
 paths are shown relative to TOP, without fetch's tree/ or collision-N/ in front. And what is in the
 files UNCHANGED lists (NUL-separated, relative to TOP's parent, as export.py writes it) goes to
@@ -30,11 +33,25 @@ file name starts counts as changed, and so does every line if a name has a line 
 Exits with an error if it can't read a report.
 """
 
-import json, os, sys
+import json, os, re, sys
 
 # Errors in which one rule failed on a file it read. Any other kind, or one that names no rule,
 # means semgrep couldn't fully read the file.
 RULE_FAILURES = {"Internal matching error", "Timeout", "Out of memory", "Stack overflow", "Too many matches"}
+
+# What follows "Internal matching error when running RULE on PATH:\n" when the rule needs the Pro
+# engine (semgrep 1.182.1 to 1.188.0). It must be all of the rest. The message names the file, and
+# the VM picks the names of fetch's files: this way a file's name can't make a real failure look like
+# this one. If semgrep changes the wording, these failures are listed as rule failures again.
+PRO_ONLY = re.compile(r" An error occurred while invoking the Semgrep engine\.[^\n]*\n\n"
+                      r"[\w:()-]+ operator is only supported in the Pro engine")
+
+
+def needs_pro(error, kind, rule, path):
+    """Whether the error is a rule that needs semgrep's Pro engine, which the free engine can't run"""
+    message, head = error.get("message"), "Internal matching error when running %s on %s:\n" % (rule, path)
+    return (kind == "Internal matching error" and isinstance(message, str) and message.startswith(head)
+            and PRO_ONLY.fullmatch(message[len(head):]) is not None)
 
 
 def oneline(text):
@@ -80,7 +97,7 @@ def semgrep(report, out_dir, top=None, unchanged=None):
         return full, oneline(shown), key in same
 
     # Errors: what kept a file from being read, or a rule from checking it
-    unread, failed, where = {}, {}, {}
+    unread, failed, pro, where = {}, {}, set(), {}
     for error in errors:
         path = error.get("path")
         if not isinstance(path, str) or not path:
@@ -90,7 +107,9 @@ def semgrep(report, out_dir, top=None, unchanged=None):
             kind = kind[0] if kind else None
         kind, rule = str(kind or "error"), error.get("rule_id")
         where[path] = place(path)
-        if isinstance(rule, str) and rule and kind in RULE_FAILURES:
+        if isinstance(rule, str) and rule and needs_pro(error, kind, rule, path):
+            pro.add(oneline(rule))
+        elif isinstance(rule, str) and rule and kind in RULE_FAILURES:
             failed.setdefault(path, set()).add((oneline(rule), kind))
         else:
             unread.setdefault(path, set()).add(kind)
@@ -161,6 +180,7 @@ def semgrep(report, out_dir, top=None, unchanged=None):
     write(out_dir, "semgrep-changed.txt", finding_lines(found_new))
     write(out_dir, "semgrep-unread.txt", unread_lines(unread_new))
     write(out_dir, "semgrep-rules-failed.txt", failed_lines(failed_new))
+    write(out_dir, "semgrep-pro-only.txt", sorted(pro))
     counts = [len(found_new), len(unread_new), len(failed_new)]
     if top:
         lines = []

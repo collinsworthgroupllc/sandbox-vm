@@ -123,9 +123,11 @@ The full reports stay in a temp folder that fetch names, `${TMPDIR:-/tmp}/sandbo
 `commits.txt` (every new commit), `changed-files.txt` (every changed file), `review.txt` (every
 flagged change) and `gitleaks.txt`, `gitleaks-renamed.txt`, `semgrep.txt`, `osv-scanner.txt` and
 `shellcheck.txt`. When semgrep left files out, `big-files.txt` and `semgrep-unread.txt` list every
-one of them, and `semgrep-rules-failed.txt` lists the files a rule failed on. `unchanged.txt` has
-what the scanners found in files that haven't changed, and `semgrep-changed.txt` and
-`shellcheck-changed.txt` what fetch showed of the rest. When plain git merged the VM's commits into
+one of them, and `semgrep-rules-failed.txt` lists the files a rule failed on.
+`semgrep-pro-only.txt` names the rules that need semgrep's Pro engine, which fetch doesn't use.
+`unchanged.txt` has what the scanners found in files that haven't changed, and
+`semgrep-changed.txt` and `shellcheck-changed.txt` what fetch showed of the rest. When plain git
+merged the VM's commits into
 your branch, `changed-since-scan.txt` lists every file that differs from fetch's last scan, and
 `diff.txt` has their diff. When fetch shortens a scanner's findings or one of these
 lists on screen, it says how many more there are, and which file has them all. The reports quote

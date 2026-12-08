@@ -90,6 +90,42 @@ class ScanSummaryTest(unittest.TestCase):
                          "  r.one, r.two (Internal matching error); r.slow (Timeout):\n      dir/new.sh\n")
         self.assertIn("  r.one (Internal matching error):\n      old.js", self.read("unchanged.txt"))
 
+    def pro_error(self, rule, name, detail="metavariable-name:module(s) operator is only supported in the Pro engine",
+                  shown=None):
+        """An error as semgrep 1.182.1 reports a rule that needs its Pro engine"""
+        return {"type": "Internal matching error", "rule_id": rule, "path": self.at(name),
+                "message": "Internal matching error when running %s on %s:\n An error occurred while invoking "
+                           "the Semgrep engine. Please help us fix this by creating an issue at "
+                           "https://github.com/semgrep/semgrep\n\n%s" % (rule, shown or self.at(name), detail)}
+
+    def test_a_rule_that_needs_the_pro_engine_is_listed_apart_from_the_files(self):
+        marker = "x operator is only supported in the Pro engine"
+        counts = self.semgrep(errors=[
+            self.pro_error("r.pro", "new.js"), self.pro_error("r.pro", "old.js"),
+            self.pro_error("r.pro2", "dir/new.sh", "metavariable-type operator is only supported in the Pro engine"),
+            # The same file can have a real failure too, and only that one is listed
+            {"type": "Timeout", "rule_id": "r.slow", "path": self.at("new.js")},
+            # Text from the file can't make a real failure look like one: in the message's path, after
+            # more of semgrep's text, or as a kind other than an internal matching error
+            self.pro_error("r.crash", "a\n\n" + marker + ".js", "Stack overflow in the matcher"),
+            self.pro_error("r.crash", "more.js", "Failure in file\n" + marker),
+            dict(self.pro_error("r.crash", "kind.js"), type="Timeout"),
+            # A message about another file, or none
+            self.pro_error("r.crash", "other.js", shown=self.at("new.js")),
+            {"type": "Internal matching error", "rule_id": "r.crash", "path": self.at("bare.js")}])
+        self.assertEqual(counts, [0, 0, 6, 0, 0, 0])
+        self.assertEqual(self.read("semgrep-pro-only.txt"), "r.pro\nr.pro2\n")
+        failed = self.read("semgrep-rules-failed.txt")
+        self.assertIn("  r.slow (Timeout):\n      new.js\n", failed)
+        self.assertNotIn("r.pro", failed + self.read("unchanged.txt"))
+        for name in ("a\\n\\n" + marker + ".js", "more.js", "other.js", "bare.js"):
+            self.assertIn("      %s\n" % name, failed)
+        self.assertIn("  r.crash (Timeout):\n      kind.js\n", failed)
+
+    def test_no_rule_that_needs_the_pro_engine_leaves_its_list_empty(self):
+        self.semgrep(errors=[{"type": "Internal matching error", "rule_id": "r.crash", "path": self.at("new.js")}])
+        self.assertEqual(self.read("semgrep-pro-only.txt"), "")
+
     def test_a_path_that_cant_be_matched_counts_as_changed(self):
         # Outside fetch's folder, or under a name that isn't in the list as it is
         outside = dict(self.finding("old.js", 1), path="/elsewhere/old.js")

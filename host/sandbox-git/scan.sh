@@ -237,7 +237,7 @@ scan_semgrep() {
         counts="$(python3 -I "$SANDBOX_GIT_LIB/scan-summary.py" semgrep "$report" "$WORK" "$dir" \
             "$WORK/unchanged" 2>"$WORK/semgrep-summary.err")" || counts=""
         numbers 6 "$counts" || counts=""
-        for name in semgrep-changed semgrep-unread semgrep-rules-failed unchanged; do
+        for name in semgrep-changed semgrep-unread semgrep-rules-failed semgrep-pro-only unchanged; do
             [ ! -f "$WORK/$name.txt" ] || save_clean "$WORK/$name.txt"
         done
     fi
@@ -281,9 +281,14 @@ EOF
         fi
         [ $((same_unread + same_failed)) -eq 0 ] ||
             note "semgrep couldn't fully check $((same_unread + same_failed)) file(s) that haven't changed $SINCE_LEFT. They're in $WORK/unchanged.txt."
+        # Not about the files: semgrep's free engine can't run these rules on any file
+        if [ -s "$WORK/semgrep-pro-only.txt" ]; then
+            note "These semgrep rules need its Pro engine, which fetch doesn't use, so they can't find anything:"
+            show_list "$WORK/semgrep-pro-only.txt" 5 | indent | indent
+        fi
     fi
     rm -f "$WORK/semgrep-summary.err"
-    for name in semgrep-changed semgrep-unread semgrep-rules-failed; do
+    for name in semgrep-changed semgrep-unread semgrep-rules-failed semgrep-pro-only; do
         [ -s "$WORK/$name.txt" ] || rm -f "$WORK/$name.txt"
     done
     big_files "$dir" "$SEMGREP_MAX_BYTES" >"$WORK/big-files.txt"
