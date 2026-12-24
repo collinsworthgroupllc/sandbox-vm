@@ -58,13 +58,15 @@ Update a tool's checksum whenever you change its version
 ## Add a provider to the LLM proxy
 
 - **`vm/llm-proxy.conf`:** a `location` like the others, with the provider's host and how it takes
-  its key: `$llm_x_api_key` for its own header, `$llm_bearer` for `Authorization`. If its ordinary
-  keys can change account settings, a `location` that refuses those paths, as for Anthropic's Admin
-  API.
+  its key: `$llm_x_api_key` or `$llm_x_goog_api_key` for its own header, `$llm_bearer` for
+  `Authorization`. Set the ones it doesn't use to `""`. If its ordinary keys can change account
+  settings or give others access, a `location` that refuses those paths, as for Anthropic's Admin API
+  and Gemini's tokens. Check whether it takes a key in the URL too, as Gemini does.
 - **`vm/llm-proxy`:** the provider in `PROVIDERS`. The commands and their messages take the list
   from there, and `tests/test_llm_proxy.py` checks that each provider in it has a `location`.
 - **`tests/test_llm_proxy.py`:** the provider's name, and its host in the test certificate.
-- **`docs/llm-proxy.md`:** the provider, and which tools use it.
+- **`docs/llm-proxy.md`:** the provider, and which tools use it. Its host also goes in
+  [network.md](network.md)'s list of services.
 
 The tests run the real config only where `nginx` is installed. Run them with it once after any
 change to `vm/llm-proxy.conf`.

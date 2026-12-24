@@ -37,6 +37,9 @@ and the Claude app.
   ([Anthropic's docs](https://claude.com/docs/third-party/claude-desktop/gateway)). With a gateway,
   the app doesn't offer Anthropic's cloud environments or Remote Control.
 
+Claude Code can also call Google's Gemini API through the proxy
+([steps](llm-proxy.md#let-an-agent-use-the-gemini-api)).
+
 ## Cowork
 
 The Claude app's Cowork mode runs its work in a VM of its own, with QEMU and KVM, so it needs

@@ -23,7 +23,7 @@ SERVICE="sb-llm-proxy.service"
 KEY_DIR="/etc/sb-llm-proxy/keys"
 ADDRESS="http://127.0.0.1:4141"
 # PROVIDER in the usage. llm-proxy.conf has a location for each.
-PROVIDERS=(anthropic openai xai)
+PROVIDERS=(anthropic openai xai gemini)
 
 # provider_names: PROVIDERS as "a, b or c", for messages
 provider_names() {
@@ -247,7 +247,7 @@ test_provider() {
         -H 'anthropic-version: 2023-06-01' "$ADDRESS/$1/v1/models")" || code=""
     # The proxy's own 503 says it has no key; a provider answers 503 when it's overloaded
     if [ "$code" = 503 ] && ! grep -q 'The LLM proxy has no' "$body"; then code="provider-503"; fi
-    # xAI answers a wrong or revoked key with 400, and says why in the body
+    # xAI and Google answer a wrong key with 400, and say why in the body
     if [ "$code" = 400 ] && grep -qi 'api key' "$body"; then code="key-400"; fi
     rm -f "$body"
     case "$code" in
@@ -255,13 +255,14 @@ test_provider() {
         503) echo "$1: no key set (sudo llm-proxy set-key $1)"; return 3 ;;
         "provider-503") echo "$1: the provider is unavailable for now (503); try again later"; return 1 ;;
         # This asks for the model list, which an OpenAI key with restricted permissions may not be
-        # allowed. Anthropic and xAI keys have no such permission.
+        # allowed. A Gemini key can be limited to other APIs or IP addresses, and Google says a new
+        # one can take a minute to work. Anthropic and xAI keys have neither.
         401|403)
-            if [ "$1" = openai ]; then
-                echo "$1: the provider refused the key ($code): it's wrong or revoked, or it may not list models, which this test asks for"
-            else
-                echo "$1: the provider refused the key ($code): it's wrong or revoked"
-            fi
+            case "$1" in
+                openai) echo "$1: the provider refused the key ($code): it's wrong or revoked, or it may not list models, which this test asks for" ;;
+                gemini) echo "$1: the provider refused the key ($code): it's wrong or revoked, or its restrictions don't allow this. A new key can take a minute to work" ;;
+                *) echo "$1: the provider refused the key ($code): it's wrong or revoked" ;;
+            esac
             return 1 ;;
         "key-400") echo "$1: the provider refused the key (400): it's wrong or revoked"; return 1 ;;
         502|504) echo "$1: the proxy couldn't reach the provider ($code)"; return 1 ;;

@@ -157,7 +157,15 @@ for provider in anthropic xai; do
     [ "$rc" -eq 1 ] && [[ "$out" == *"refused the key (403): it's wrong or revoked" ]] || bad "$provider's 403 isn't 'refused the key': $rc $out"
     [[ "$out" != *"list models"* ]] || bad "$provider's refused key was said to maybe lack a models permission: $out"
 done
-# xAI answers a wrong key with 400, saying so in the body; another 400 stays unexpected
+# A Gemini key can have restrictions, and a new one can take a minute to work
+for code in 401 403; do
+    out="$(CODE=$code test_provider gemini)"; rc=$?
+    [ "$rc" -eq 1 ] && [[ "$out" == *"refused the key ($code)"*"restrictions"*"a minute"* ]] || bad "gemini's $code doesn't name the key's restrictions and the wait: $rc $out"
+done
+# Google and xAI answer a wrong key with 400, saying so in the body; another 400 stays unexpected
+BODY='{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}'
+out="$(CODE=400 test_provider gemini)"; rc=$?
+[ "$rc" -eq 1 ] && [[ "$out" == *"refused the key (400)"* ]] || bad "Google's 400 for a wrong key isn't 'refused the key': $rc $out"
 BODY='{"code":"Client specified an invalid argument","error":"Incorrect API key provided: xa***00."}'
 out="$(CODE=400 test_provider xai)"; rc=$?
 [ "$rc" -eq 1 ] && [[ "$out" == *"refused the key (400)"* ]] || bad "xAI's 400 for a wrong key isn't 'refused the key': $rc $out"

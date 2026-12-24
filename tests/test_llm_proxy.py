@@ -33,8 +33,11 @@ def providers():
 class Files(unittest.TestCase):
     def test_every_provider_has_a_location(self):
         conf = read("vm", "llm-proxy.conf")
-        self.assertEqual(sorted(re.findall(r"(?m)^\s*location /([a-z]+)/v1/ \{", conf)),
-                         sorted(providers()))
+        # Each provider's location is the one that reads its key file
+        found = re.findall(r"(?m)^\s*location (.+) \{\n\s*include /etc/sb-llm-proxy/keys/([a-z]+)\.conf;", conf)
+        self.assertEqual(sorted(name for _, name in found), sorted(providers()))
+        for path, name in found:
+            self.assertIn(name, path)
 
     def test_known_providers_are_the_ones_in_PROVIDERS(self):
         code = ('PROVIDERS=(%s)\ndie() { echo "$*"; exit 1; }\n' % " ".join(providers())
@@ -102,7 +105,8 @@ class Files(unittest.TestCase):
         code = "LC_COLLATE=C\n" + from_script("valid_key") + 'valid_key "$1"'
         def ok(key):
             return subprocess.run(["bash", "-c", code, "_", key]).returncode == 0
-        for key in ("sk-ant-api03-Ab_c-1", "sk-ant-oat01-Ab_c-1", "sk-proj-A1.b~c+d/e=f", "xai-abc123"):
+        for key in ("sk-ant-api03-Ab_c-1", "sk-ant-oat01-Ab_c-1", "sk-proj-A1.b~c+d/e=f", "xai-abc123",
+                    "AQ.Ab_c-1"):
             self.assertTrue(ok(key), key)
         for key in ("", 'a"b', "a b", "a$b", "a;b", "a\nb", "a\\b", "a}b", "é"):
             self.assertFalse(ok(key), repr(key))
@@ -171,7 +175,8 @@ class RealNginx(unittest.TestCase):
         openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "srv.key", "-out", "srv.csr",
                 "-subj", "/CN=provider")
         with open(os.path.join(cls.dir, "ext"), "w") as f:
-            f.write("subjectAltName=DNS:api.anthropic.com,DNS:api.openai.com,DNS:api.x.ai\n")
+            f.write("subjectAltName=DNS:api.anthropic.com,DNS:api.openai.com,DNS:api.x.ai,"
+                    "DNS:generativelanguage.googleapis.com\n")
         openssl("x509", "-req", "-in", "srv.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
                 "-CAcreateserial", "-out", "srv.pem", "-days", "2", "-extfile", "ext")
         cls.upstream = ThreadingHTTPServer(("127.0.0.1", 0), FakeProvider)
@@ -182,7 +187,7 @@ class RealNginx(unittest.TestCase):
         threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
         cls.addClassCleanup(cls.upstream.server_close)
         cls.addClassCleanup(cls.upstream.shutdown)
-        keys = {"anthropic": "REAL-A", "openai": "REAL-O", "xai": "REAL-X"}
+        keys = {"anthropic": "REAL-A", "openai": "REAL-O", "xai": "REAL-X", "gemini": "REAL-G"}
         cls.port = cls.start("full", keys, "ca.pem")
         cls.keyless_port = cls.start("keyless", {}, "ca.pem")
         cls.plan_port = cls.start("plan", {"anthropic": "sk-ant-oat01-REAL"}, "ca.pem")
@@ -194,7 +199,7 @@ class RealNginx(unittest.TestCase):
         base = os.path.join(cls.dir, name)
         os.makedirs(os.path.join(base, "keys"))
         os.makedirs(os.path.join(base, "run"))
-        for provider in ("anthropic", "openai", "xai"):
+        for provider in providers():
             with open(os.path.join(base, "keys", provider + ".conf"), "w") as f:
                 f.write('set $llm_key "%s";\n' % keys.get(provider, ""))
         port = free_port()
@@ -275,9 +280,68 @@ class RealNginx(unittest.TestCase):
             self.assertEqual(sent["headers"].get_all("Authorization"), ["Bearer " + key])
             self.assertIsNone(sent["headers"]["x-api-key"])
 
+    def test_gemini_gets_the_real_key_in_its_header(self):
+        placeholders = {"x-goog-api-key": "placeholder", "x-api-key": "placeholder",
+                        "Authorization": "Bearer placeholder"}
+        for path, want in (
+                ("/gemini/v1/models", "/v1/models"),
+                ("/gemini/v1beta/models/m:streamGenerateContent?alt=sse",
+                 "/v1beta/models/m:streamGenerateContent?alt=sse"),
+                ("/gemini/v1beta/files/f:download?alt=media", "/v1beta/files/f:download?alt=media"),
+                # An upload starts under the base URL. Google's Node SDK then keeps only the host of
+                # the base URL, so the rest of it comes without /gemini.
+                ("/gemini/upload/v1beta/files", "/upload/v1beta/files"),
+                ("/upload/v1beta/files?upload_id=a&upload_protocol=resumable",
+                 "/upload/v1beta/files?upload_id=a&upload_protocol=resumable"),
+                ("/gemini/upload/v1/files", "/upload/v1/files"),
+                # Names that only look like the refused calls
+                ("/gemini/v1beta/models/permissions:generateContent",
+                 "/v1beta/models/permissions:generateContent"),
+                ("/upload/v1beta/environments/e/files/auth_tokens.py",
+                 "/upload/v1beta/environments/e/files/auth_tokens.py")):
+            status, _ = self.ask(path, headers=placeholders)
+            self.assertEqual(status, 200, path)
+            sent = FakeProvider.seen[0]
+            self.assertEqual(sent["path"], want)
+            self.assertEqual(sent["headers"]["Host"], "generativelanguage.googleapis.com")
+            self.assertEqual(sent["headers"].get_all("x-goog-api-key"), ["REAL-G"])
+            self.assertIsNone(sent["headers"]["x-api-key"])
+            self.assertIsNone(sent["headers"]["Authorization"])
+
+    def test_a_key_in_a_gemini_url_is_dropped(self):
+        # Google takes it over the key in the header, so a placeholder there would hide the real key
+        for args, want in (("?key=placeholder", ""), ("?key=", ""), ("?alt=sse&key=placeholder", "?alt=sse&"),
+                           ("?key=placeholder&alt=sse", "?alt=sse"), ("?a=1&key=p&b=2", "?a=1&b=2"),
+                           ("?monkey=1&keys=2", "?monkey=1&keys=2")):
+            status, _ = self.ask("/gemini/v1/models" + args, method="GET", body=None)
+            self.assertEqual(status, 200, args)
+            self.assertEqual(FakeProvider.seen[0]["path"], "/v1/models" + want)
+            self.assertEqual(FakeProvider.seen[0]["headers"].get_all("x-goog-api-key"), ["REAL-G"])
+
+    def test_gemini_calls_that_give_access_away_are_refused(self):
+        for path in ("/v1beta/auth_tokens", "/v1beta/Auth_Tokens", "/v1beta/%61uth_tokens",
+                     "/v1beta/x/../auth_tokens", "/v1beta//auth_tokens", "/v1beta/auth_tokens/",
+                     "/v1beta/interactions/i/auth_tokens", "/v1beta/interactions/i/auth_tokens/t",
+                     "/v1beta/tunedModels/t/permissions", "/v1beta/tunedModels/t/permissions/p",
+                     "/v1beta/corpora/c/permissions", "/v1beta/tunedModels/t:transferOwnership"):
+            for start in ("/gemini", "/gemini/upload", "/upload"):
+                status, data = self.ask(start + path)
+                self.assertEqual(status, 404, start + path)
+                self.assertIn(b"gives access", data)
+                self.assertEqual(FakeProvider.seen, [], start + path)
+
+    def test_only_gemini_gets_its_header(self):
+        for name in ("anthropic", "openai", "xai"):
+            status, _ = self.ask("/%s/v1/models" % name, headers={"x-goog-api-key": "placeholder"})
+            self.assertEqual(status, 200)
+            self.assertIsNone(FakeProvider.seen[0]["headers"]["x-goog-api-key"], name)
+
     def test_nothing_else_is_forwarded(self):
         for path in ("/", "/v1/messages", "/anthropic/", "/anthropic/admin", "/openai/v2/x",
                      "/anthropic/v1/../../etc/passwd", "/other/v1/models",
+                     "/gemini/", "/gemini/v1alpha/models", "/gemini/v1x/models", "/upload/",
+                     "/upload/v1alpha/files", "/anthropic/upload/v1/files", "/v1beta/models",
+                     "/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
                      # Anthropic's Admin API, which an unscoped personal key can call
                      "/anthropic/v1/organizations/me", "/anthropic/v1/Organizations/invites",
                      "/anthropic/v1/x/../organizations/users", "/anthropic/v1/%6Frganizations/me"):
@@ -289,6 +353,7 @@ class RealNginx(unittest.TestCase):
         # A newline (%0A) in the path stops the rewrite from matching. nginx would then send the path
         # as written, here past the Admin API's location.
         for path in ("/anthropic/v1/a%0Ab", "/openai/v1/a%0Ab", "/xai/v1/a%0Ab", "/anthropic/v1/a%09b",
+                     "/gemini/v1beta/a%0Ab", "/upload/v1beta/a%0Ab", "/gemini/v1beta/a%0A/../auth_tokens",
                      "/v1/organizations/me/../../../anthropic/v1/a%0Ab"):
             status, _ = self.ask(path, method="GET", body=None)
             self.assertIn(status, (400, 404), path)
@@ -316,6 +381,19 @@ class RealNginx(unittest.TestCase):
                 self.assertIn(b"refuses web pages", data)
                 self.assertEqual(FakeProvider.seen, [], origin)
 
+    def test_a_get_from_another_sites_page_is_refused(self):
+        # An image or a script on a page: no Origin, but the browser says it's from another site.
+        # Google wraps a reply in a script (?callback=), which such a page could read.
+        for path in ("/gemini/v1beta/files?callback=f", "/openai/v1/files", "/anthropic/v1/files"):
+            status, data = self.ask(path, method="GET", body=None, headers={"Sec-Fetch-Site": "cross-site"})
+            self.assertEqual(status, 403, path)
+            self.assertIn(b"refuses web pages", data)
+            self.assertEqual(FakeProvider.seen, [], path)
+        for headers in ({}, {"Sec-Fetch-Site": "none"}, {"Sec-Fetch-Site": "same-site"},
+                        {"Sec-Fetch-Site": "cross-site", "Origin": "http://localhost:5173"}):
+            status, _ = self.ask("/gemini/v1beta/files", method="GET", body=None, headers=headers)
+            self.assertEqual(status, 200, headers)
+
     def test_web_pages_from_this_vm_get_through(self):
         for origin in ("http://localhost:5173", "http://127.0.0.1:8000", "http://[::1]:3000"):
             status, _ = self.ask("/openai/v1/responses", headers={"Origin": origin})
@@ -323,7 +401,7 @@ class RealNginx(unittest.TestCase):
             self.assertEqual(FakeProvider.seen[0]["headers"]["Origin"], origin)
 
     def test_no_key_is_refused_and_nothing_is_sent(self):
-        for name in ("anthropic", "openai", "xai"):
+        for name in providers():
             status, data = self.ask("/%s/v1/models" % name, port=self.keyless_port)
             self.assertEqual(status, 503)
             self.assertIn(("sudo llm-proxy set-key " + name).encode(), data)
@@ -331,9 +409,10 @@ class RealNginx(unittest.TestCase):
             self.assertEqual(FakeProvider.seen, [])
 
     def test_a_provider_it_cant_verify_never_gets_the_key(self):
-        status, _ = self.ask("/anthropic/v1/messages", port=self.untrusting_port)
-        self.assertEqual(status, 502)
-        self.assertEqual(FakeProvider.seen, [])
+        for name in providers():
+            status, _ = self.ask("/%s/v1/models" % name, port=self.untrusting_port)
+            self.assertEqual(status, 502, name)
+            self.assertEqual(FakeProvider.seen, [], name)
 
     def test_a_reply_arrives_as_its_written(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
