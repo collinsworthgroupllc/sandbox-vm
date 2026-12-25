@@ -254,6 +254,7 @@ router's own IPv6 address, which detect may not cover
 
 ## More documentation
 
+- [docs/promo](docs/promo/README.md): the script, captions and picture of the three-minute video.
 - [docs/setup.md](docs/setup.md): each setup step in full, with every common option and the
   warnings.
 - [docs/architecture.md](docs/architecture.md): diagrams of what can reach what, and how code gets

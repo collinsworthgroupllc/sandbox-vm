@@ -1,0 +1,140 @@
+WEBVTT
+
+00:00:01.200 --> 00:00:05.536
+Every command an AI agent runs
+on your computer runs as you.
+
+00:00:07.350 --> 00:00:11.350
+It can read your files. Your
+keys. Your logged-in sessions.
+
+00:00:11.350 --> 00:00:12.888
+And it's already on your network.
+
+00:00:14.600 --> 00:00:19.495
+One coding agent deleted a company's
+production database, and its backups.
+
+00:00:23.400 --> 00:00:24.691
+It took nine seconds.
+
+00:00:26.350 --> 00:00:28.350
+And it doesn't take an agent.
+
+00:00:28.350 --> 00:00:31.350
+Two poisoned releases of
+axios, a hugely popular
+
+00:00:31.350 --> 00:00:33.865
+package, pulled in a
+remote access trojan.
+
+00:00:35.350 --> 00:00:42.001
+So you approve every prompt, one by one.
+Or you turn the prompts off, and hope.
+
+00:00:44.900 --> 00:00:47.839
+Or, you give it a computer of its own.
+
+00:00:49.300 --> 00:00:51.620
+This is sandbox-vm.
+
+00:00:51.620 --> 00:00:54.820
+One command builds a
+complete Linux desktop, in
+
+00:00:54.820 --> 00:00:57.919
+a virtual machine, on the
+computer you already have.
+
+00:00:58.750 --> 00:01:00.870
+Your agents run inside it.
+
+00:01:00.870 --> 00:01:05.253
+So do your editor, your browser, and
+every package you're not sure about.
+
+00:01:05.750 --> 00:01:08.840
+It shares no folders with your computer.
+
+00:01:08.840 --> 00:01:13.159
+And its firewall lets agents reach the
+internet, but not your home network.
+
+00:01:14.350 --> 00:01:19.303
+So, those risky commands you'd
+never let an agent run? Let it.
+
+00:01:20.150 --> 00:01:24.190
+Skip the permission prompts.
+Install the mystery package.
+
+00:01:24.190 --> 00:01:27.907
+What's unsafe on your computer
+isn't so unsafe in here.
+
+00:01:28.750 --> 00:01:33.107
+And when something does go
+wrong? The fallout is contained.
+
+00:01:33.950 --> 00:01:38.849
+Throw it away, run setup again, and
+minutes later, you have a clean one.
+
+00:01:41.950 --> 00:01:45.636
+And your code? It travels through you.
+
+00:01:46.550 --> 00:01:49.560
+Clone from GitHub to your
+computer, as always.
+
+00:01:49.560 --> 00:01:55.009
+One command, sandbox-git init,
+copies your branch into the VM.
+
+00:01:55.550 --> 00:01:59.909
+The agent works and commits there.
+It never gets your GitHub login.
+
+00:02:00.950 --> 00:02:02.729
+Then you fetch.
+
+00:02:02.729 --> 00:02:06.769
+Its commits wait in quarantine on your
+computer, where nothing in them runs.
+
+00:02:07.550 --> 00:02:11.380
+Four scanners, installed
+once, look for secrets,
+
+00:02:11.380 --> 00:02:13.775
+unsafe code, and known
+vulnerabilities.
+
+00:02:14.750 --> 00:02:19.718
+You read the changes, merge them,
+and push to GitHub. The VM cannot.
+
+00:02:22.750 --> 00:02:28.897
+Setup is quick. Clone it. Prepare
+your computer, once. Run setup.
+
+00:02:29.750 --> 00:02:34.610
+The install runs by itself.
+This one took thirteen minutes.
+
+00:02:34.610 --> 00:02:38.722
+Log in, choose your passwords,
+sign in to your agent, and go.
+
+00:02:39.550 --> 00:02:43.740
+Does it remove every
+risk? No. Nothing does.
+
+00:02:43.740 --> 00:02:46.517
+But it can turn a terrible
+day into a small one.
+
+00:02:48.000 --> 00:02:52.801
+sandbox-vm. Free and open
+source, for Ubuntu and Mac.
