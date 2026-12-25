@@ -11,7 +11,7 @@ Mac: the first `git` command offers to install Apple's Command Line Tools. Accep
 `python3`, which setup.sh needs.
 
 ```sh
-git clone https://gitlab.com/opensource2354646/sandbox-vm.git ~/sandbox-vm
+git clone https://github.com/collinsworthgroupllc/sandbox-vm.git ~/sandbox-vm
 cd ~/sandbox-vm
 ```
 
@@ -247,8 +247,8 @@ adds skips the scans ([plain git](git-sync.md#how-it-takes-effect)). To send you
 to the VM, use `~/sandbox-vm/sandbox-git push BRANCH`.
 
 `init` also writes shell commands, which work from any folder: for a repo folder `hiit` with a
-GitLab `origin`, `pullAgentHiit BRANCH` (step 1: fetch and scan the agent's work) and
-`pushGitlabHiit BRANCH` (step 4), plus `scanRepo`, which runs
+GitHub `origin`, `pullAgentHiit BRANCH` (step 1: fetch and scan the agent's work) and
+`pushGithubHiit BRANCH` (step 4), plus `scanRepo`, which runs
 [vulnerability-scanning.sh](vulnerability-scanning.md) on the repo you're in.
 
 > **Personalize to your preferences.** They're a starting point: edit

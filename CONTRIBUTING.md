@@ -1,6 +1,6 @@
 # Contributing
 
-Issues and merge requests are welcome. This project is maintained by one person, so replies may be
+Issues and pull requests are welcome. This project is maintained by one person, so replies may be
 slow. Report security problems privately: [SECURITY.md](SECURITY.md).
 
 ## Check your changes
@@ -85,4 +85,4 @@ For a bug fix, write the test first and check that it fails on the old code.
 - `sb-` marks accounts, services and config files in the VM, and `sandbox-vm` the project's folders
   and SSH key. Don't rename them: that breaks existing VMs and people's keys.
 - A claim about an outside source has to match it: read the source first, not a summary of it.
-- Say what you tested in a merge request, and what you couldn't: a Mac, or a real VM build, say.
+- Say what you tested in a pull request, and what you couldn't: a Mac, or a real VM build, say.

@@ -78,7 +78,7 @@ again.
    remote ([details](#remove)).
 
 init also writes [shell commands](#shell-commands) for steps 3 and 5, such as `pullAgentHiit` and
-`pushGitlabHiit`.
+`pushGithubHiit`.
 
 ### Squash to keep the agent's commits out
 
@@ -454,8 +454,8 @@ in:
 `<Repo>` is the repo's folder name in CamelCase (`my-app` → `MyApp`). `<Hosting>` is the hosting
 service's name when the remote is `origin` and its URL is GitHub, GitLab, Bitbucket or Codeberg.
 Otherwise it's the remote's own name in CamelCase: `Origin` for an `origin` on another service, or
-`Upstream` for `upstream` in a repo with no `origin`. So a repo folder `hiit` with a GitLab
-`origin` gets `pullAgentHiit` and `pushGitlabHiit`. If a name is already taken (another repo with
+`Upstream` for `upstream` in a repo with no `origin`. So a repo folder `hiit` with a GitHub
+`origin` gets `pullAgentHiit` and `pushGithubHiit`. If a name is already taken (another repo with
 the same folder name, or your own command), init doesn't write it, and says so.
 
 They live in `~/.config/sandbox-git/aliases.sh`. The first init asks before adding one line to

@@ -119,7 +119,7 @@ prints.
 
 ```sh
 sudo apt install git
-git clone https://gitlab.com/opensource2354646/sandbox-vm.git ~/sandbox-vm
+git clone https://github.com/collinsworthgroupllc/sandbox-vm.git ~/sandbox-vm
 cd ~/sandbox-vm
 host/linux/prepare-host.sh     # once, as yourself, not with sudo; then log out and back in
 ./setup.sh --claude --vscode   # follow the install with the log command it prints
@@ -137,7 +137,7 @@ behind the VPN.
 2. In a terminal on the Mac's own desktop, not over SSH:
 
    ```sh
-   git clone https://gitlab.com/opensource2354646/sandbox-vm.git ~/sandbox-vm
+   git clone https://github.com/collinsworthgroupllc/sandbox-vm.git ~/sandbox-vm
    cd ~/sandbox-vm
    ./setup.sh --network bridged --claude --vscode
    ```

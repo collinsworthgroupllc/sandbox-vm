@@ -3,8 +3,9 @@
 ## Report a vulnerability
 
 Please report it privately, not in a public issue, so it isn't announced before it's fixed. On
-GitLab, open a [new issue](https://gitlab.com/opensource2354646/sandbox-vm/-/issues/new) in this repo
-and tick **This issue is confidential** before you create it.
+GitHub, open the repo's **Security** tab and choose
+[**Report a vulnerability**](https://github.com/collinsworthgroupllc/sandbox-vm/security/advisories/new).
+Only you and the maintainer can see the report.
 
 This project is maintained by one person, so replies are best effort, with no promised timeline.
 
